@@ -13,10 +13,17 @@ use syn::{
     punctuated::Punctuated,
     spanned::Spanned,
     token::{Brace, Comma, Paren},
-    DeriveInput, Error, Expr, FieldValue, Fields, FnArg, GenericParam, Generics, Ident, ItemFn,
-    ItemStruct, Lifetime, Lit, Member, Pat, Result, Token, Type, TypePath, WhereClause,
-    WherePredicate,
+    DeriveInput, Error, Expr, ExprLit, ExprUnary, FieldValue, Fields, FnArg, GenericParam,
+    Generics, Ident, ItemFn, ItemStruct, Lifetime, Lit, Member, Pat, Result, Token, Type, TypePath,
+    UnOp, WhereClause, WherePredicate,
 };
+
+fn prop_type_marker_name(field: &Ident) -> Ident {
+    format_ident!(
+        "__iocraft_prop_type_{}",
+        field.to_string().trim_start_matches("r#")
+    )
+}
 
 fn iocraft_path() -> Result<proc_macro2::TokenStream> {
     match proc_macro_crate::crate_name("iocraft")
@@ -82,6 +89,25 @@ impl Parse for ParsedElement {
     }
 }
 
+fn float_literal_prop_setter(
+    iocraft: &proc_macro2::TokenStream,
+    member: &Member,
+    expr: &Expr,
+) -> proc_macro2::TokenStream {
+    let Member::Named(ident) = member else {
+        return quote!(.#member(#expr));
+    };
+    let marker = prop_type_marker_name(ident);
+    let marker = quote_spanned!(ident.span()=> #marker);
+    quote! {
+        .#member({
+            #[allow(unused_imports)]
+            use #iocraft::{FloatLiteralAny as _, FloatLiteralF32 as _};
+            (&#iocraft::FloatLiteral(Props::#marker())).__iocraft_float_literal(#expr)
+        })
+    }
+}
+
 impl ToTokens for ParsedElement {
     fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
         let iocraft = match iocraft_path() {
@@ -127,8 +153,22 @@ impl ToTokens for ParsedElement {
                             let value = lit.base10_parse::<f32>().unwrap();
                             quote!(.#member(#iocraft::Percent(#value)))
                         }
+                        Lit::Float(lit) if lit.suffix().is_empty() => {
+                            float_literal_prop_setter(&iocraft, member, expr)
+                        }
                         _ => quote!(.#member(#expr)),
                     },
+                    Expr::Unary(ExprUnary {
+                        op: UnOp::Neg(_),
+                        expr: operand,
+                        ..
+                    }) if matches!(
+                        &**operand,
+                        Expr::Lit(ExprLit { lit: Lit::Float(lit), .. }) if lit.suffix().is_empty()
+                    ) =>
+                    {
+                        float_literal_prop_setter(&iocraft, member, expr)
+                    }
                     _ => quote!(.#member(#expr)),
                 }),
             })
@@ -731,7 +771,23 @@ impl ToTokens for ParsedProps {
             }),
             Fields::Unnamed(_) => unreachable!("tuple structs rejected while parsing"),
         };
-        let (props_impl_generics, _, props_where_clause) = def.generics.split_for_impl();
+        let (props_impl_generics, props_ty_generics, props_where_clause) =
+            def.generics.split_for_impl();
+        let prop_type_markers = def.fields.iter().map(|field| {
+            let name = prop_type_marker_name(
+                field
+                    .ident
+                    .as_ref()
+                    .expect("named fields checked while parsing"),
+            );
+            let ty = &field.ty;
+            quote! {
+                #[doc(hidden)]
+                #vis fn #name() -> ::core::marker::PhantomData<#ty> {
+                    ::core::marker::PhantomData
+                }
+            }
+        });
         let (complete_impl_generics, _, complete_where_clause) =
             builder_def.generics.split_for_impl();
 
@@ -753,6 +809,10 @@ impl ToTokens for ParsedProps {
                         _iocraft_marker: std::marker::PhantomData,
                     }
                 }
+            }
+
+            impl #props_impl_generics #name #props_ty_generics #props_where_clause {
+                #(#prop_type_markers)*
             }
 
             impl #builder_impl_generics #builder_name #builder_ty_generics #builder_where_clause {

@@ -20,13 +20,20 @@ use futures::{
 use std::io;
 use taffy::{
     AvailableSpace, Dimension, Display, Layout, NodeId, Overflow, Point, Rect, Size, Style,
-    TaffyTree,
+    TaffyTree, TraversePartialTree,
 };
 
 pub(crate) struct UpdateContext<'a, 'w> {
     terminal: Option<&'a mut Terminal<'w>>,
+    system_context: &'a SystemContext,
     layout_engine: &'a mut LayoutEngine,
     did_clear_terminal_output: bool,
+}
+
+impl<'a> UpdateContext<'a, '_> {
+    pub fn system_context(&self) -> &'a SystemContext {
+        self.system_context
+    }
 }
 
 /// Provides information and operations that low level component implementations may need to
@@ -75,11 +82,6 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
         }
     }
 
-    /// Returns a mutable reference to the terminal, if we're in a terminal render loop.
-    pub(crate) fn terminal_mut(&mut self) -> Option<&mut Terminal<'w>> {
-        self.context.terminal.as_deref_mut()
-    }
-
     pub(crate) fn terminal_size(&self) -> Option<(u16, u16)> {
         self.context
             .terminal
@@ -110,6 +112,12 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
             .expect("we should be able to set the style");
     }
 
+    /// Sets the layout style when it differs from the current style.
+    /// An unchanged style leaves the cached layout intact.
+    pub fn set_layout_style_if_changed(&mut self, layout_style: taffy::style::Style) {
+        set_style_if_changed(self.context.layout_engine, self.node_id, layout_style);
+    }
+
     /// Sets the measure function of the current component, which is invoked to calculate the area
     /// that the component's content should occupy.
     pub fn set_measure_func(&mut self, measure_func: MeasureFunc) {
@@ -129,16 +137,14 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
     /// layout purposes.
     pub fn set_transparent_layout(&mut self, transparent_layout: bool) {
         if transparent_layout && !self.transparent_layout {
-            self.context
-                .layout_engine
-                .set_style(
-                    self.node_id,
-                    Style {
-                        display: Display::None,
-                        ..Default::default()
-                    },
-                )
-                .expect("we should be able to set the style");
+            set_style_if_changed(
+                self.context.layout_engine,
+                self.node_id,
+                Style {
+                    display: Display::None,
+                    ..Default::default()
+                },
+            );
         }
         self.transparent_layout = transparent_layout;
     }
@@ -198,12 +204,22 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
                     used_components.push_back(child.key().clone(), component);
                 }
 
-                self.context
-                    .layout_engine
-                    .set_children(self.node_id, &direct_child_node_ids)
-                    .expect("we should be able to set the children");
+                set_children_if_changed(
+                    self.context.layout_engine,
+                    self.node_id,
+                    &direct_child_node_ids,
+                );
 
                 for component in self.children.components.iter() {
+                    // XXX: `remove` detaches the node from its parent without marking the parent
+                    // dirty. That parent belongs to an ancestor when this component is
+                    // transparent, so the ancestor won't see a changed child list either.
+                    if let Some(parent) = self.context.layout_engine.parent(component.node_id()) {
+                        self.context
+                            .layout_engine
+                            .mark_dirty(parent)
+                            .expect("we should be able to mark the node as dirty");
+                    }
                     self.context
                         .layout_engine
                         .remove(component.node_id())
@@ -351,6 +367,38 @@ pub(crate) struct LayoutEngineNodeContext {
 
 pub(crate) type LayoutEngine = TaffyTree<LayoutEngineNodeContext>;
 
+// Taffy marks nodes dirty on every `set_style` and `set_children` call, even when nothing
+// changed, which forces their layouts (and their ancestors') to be recomputed.
+fn set_style_if_changed(layout_engine: &mut LayoutEngine, node_id: NodeId, style: Style) {
+    if layout_engine
+        .style(node_id)
+        .is_ok_and(|current| *current == style)
+    {
+        return;
+    }
+    layout_engine
+        .set_style(node_id, style)
+        .expect("we should be able to set the style");
+}
+
+fn set_children_if_changed(layout_engine: &mut LayoutEngine, node_id: NodeId, children: &[NodeId]) {
+    // Moving a child out of a transparent component's parent can clear its parent link
+    // after it has been attached to the component's own node.
+    if layout_engine.child_count(node_id) == children.len()
+        && layout_engine
+            .child_ids(node_id)
+            .zip(children.iter().copied())
+            .all(|(current, child)| {
+                current == child && layout_engine.parent(child) == Some(node_id)
+            })
+    {
+        return;
+    }
+    layout_engine
+        .set_children(node_id, children)
+        .expect("we should be able to set the children");
+}
+
 struct Tree<'a> {
     layout_engine: LayoutEngine,
     wrapper_node_id: NodeId,
@@ -382,15 +430,15 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn render(
-        &mut self,
-        max_width: Option<usize>,
-        terminal: Option<&mut Terminal<'_>>,
-    ) -> RenderOutput {
+    fn update(&mut self, max_width: Option<usize>, terminal: Option<&mut Terminal<'_>>) -> bool {
         let mut wrapper_child_node_ids = vec![self.root_component.node_id()];
         let did_clear_terminal_output = {
+            // The context stack mutably borrows the tree's context, so components are given a
+            // separate handle to it as well.
+            let system_context = self.system_context.clone();
             let mut context = UpdateContext {
                 terminal,
+                system_context: &system_context,
                 layout_engine: &mut self.layout_engine,
                 did_clear_terminal_output: false,
             };
@@ -403,26 +451,36 @@ impl<'a> Tree<'a> {
             );
             context.did_clear_terminal_output
         };
-        self.layout_engine
-            .set_children(self.wrapper_node_id, &wrapper_child_node_ids)
-            .expect("we should be able to set the children");
+        set_children_if_changed(
+            &mut self.layout_engine,
+            self.wrapper_node_id,
+            &wrapper_child_node_ids,
+        );
 
         // Set wrapper max width for `width: 100pct` to work because available_space in
         // compute_layout_with_measure is not enough:
         if let Some(w) = max_width {
-            self.layout_engine
-                .set_style(
-                    self.wrapper_node_id,
-                    Style {
-                        size: Size {
-                            width: Dimension::Length(w as _),
-                            height: Dimension::Auto,
-                        },
-                        ..Default::default()
+            set_style_if_changed(
+                &mut self.layout_engine,
+                self.wrapper_node_id,
+                Style {
+                    size: Size {
+                        width: Dimension::Length(w as _),
+                        height: Dimension::Auto,
                     },
-                )
-                .expect("we should be able to set the style");
+                    ..Default::default()
+                },
+            );
         }
+        did_clear_terminal_output
+    }
+
+    fn render(
+        &mut self,
+        max_width: Option<usize>,
+        terminal: Option<&mut Terminal<'_>>,
+    ) -> RenderOutput {
+        let did_clear_terminal_output = self.update(max_width, terminal);
 
         self.layout_engine
             .compute_layout_with_measure(
@@ -490,9 +548,20 @@ impl<'a> Tree<'a> {
             let terminal_size = term.size();
             term.synchronized_update(|mut term| {
                 let output = self.render(terminal_size.map(|(w, _)| w as usize), Some(&mut term));
-                if output.did_clear_terminal_output || prev_canvas.as_ref() != Some(&output.canvas)
-                {
-                    let prev = if output.did_clear_terminal_output {
+                // XXX: This must happen before the output queue is drained. Otherwise output queued
+                // in between could be left sitting in the queue without waking the loop.
+                self.system_context.clear_changes();
+                let mut did_clear_terminal_output = output.did_clear_terminal_output;
+                let messages = self.system_context.take_output();
+                if !messages.is_empty() {
+                    if !did_clear_terminal_output {
+                        term.clear_canvas()?;
+                        did_clear_terminal_output = true;
+                    }
+                    let _ = term.print_above(&messages);
+                }
+                if did_clear_terminal_output || prev_canvas.as_ref() != Some(&output.canvas) {
+                    let prev = if did_clear_terminal_output {
                         None
                     } else {
                         prev_canvas.as_ref()
@@ -515,9 +584,11 @@ impl<'a> Tree<'a> {
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
-            if let Either::Right((result, _)) =
-                select(self.root_component.wait().boxed(), term.wait().boxed()).await
-            {
+            let tree_changed = select(
+                self.root_component.wait().boxed(),
+                self.system_context.wait().boxed(),
+            );
+            if let Either::Right((result, _)) = select(tree_changed, term.wait().boxed()).await {
                 result?;
             }
             if self.system_context.should_exit() || term.received_ctrl_c() {
@@ -540,6 +611,22 @@ impl<'a> Tree<'a> {
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
+        }
+
+        // Output may have been queued since the last render pass, e.g. by a future that queued
+        // output and then requested an exit.
+        let messages = self.system_context.take_output();
+        if !messages.is_empty() {
+            term.synchronized_update(|term| {
+                term.clear_canvas()?;
+                // XXX: Output queued while this is printed is dropped. Draining repeatedly would
+                // hang if printing always queues more output.
+                let _ = term.print_above(&messages);
+                if let Some(canvas) = &prev_canvas {
+                    term.write_canvas(None, canvas)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -599,9 +686,68 @@ where
 mod tests {
     use super::*;
     use crate::prelude::*;
-    use core::future::Future;
+    use core::{future::Future, time::Duration};
     use macro_rules_attribute::apply;
     use smol_macros::test;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Props)]
+    struct MouseCaptureSetterProps {
+        #[iocraft(required)]
+        enabled: bool,
+        #[iocraft(required)]
+        renders: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn MouseCaptureSetter(
+        hooks: Hooks,
+        props: &MouseCaptureSetterProps,
+    ) -> impl Into<AnyElement<'static>> {
+        props.renders.fetch_add(1, Ordering::Relaxed);
+        hooks
+            .use_context::<SystemContext>()
+            .set_mouse_capture(props.enabled);
+        element!(View)
+    }
+
+    #[derive(Props)]
+    struct ConflictingMouseCaptureProps {
+        #[iocraft(required)]
+        renders: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn ConflictingMouseCapture(
+        mut hooks: Hooks,
+        props: &ConflictingMouseCaptureProps,
+    ) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context::<SystemContext>().clone();
+        hooks.use_future(async move {
+            smol::Timer::after(Duration::from_millis(50)).await;
+            system.exit();
+        });
+        element! {
+            View {
+                MouseCaptureSetter(enabled: true, renders: props.renders.clone())
+                MouseCaptureSetter(enabled: false, renders: props.renders.clone())
+            }
+        }
+    }
+
+    #[apply(test!)]
+    async fn test_mouse_capture_changes_during_render_do_not_rerender() {
+        let renders = Arc::new(AtomicUsize::new(0));
+        element!(ConflictingMouseCapture(renders: renders.clone()))
+            .mock_terminal_render_loop(MockTerminalConfig::default())
+            .collect::<Vec<_>>()
+            .await;
+        // Each setter renders once for the initial pass.
+        assert_eq!(renders.load(Ordering::Relaxed), 2);
+    }
 
     #[derive(Default, Props)]
     struct MyInnerComponentProps {
@@ -622,7 +768,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut tick = hooks.use_state(|| 0);
 
         hooks.use_future(async move {
@@ -657,6 +803,284 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    #[derive(Default, Props)]
+    struct ConditionalChildProps {
+        show: Arc<AtomicBool>,
+    }
+
+    #[component]
+    fn ConditionalChild(props: &ConditionalChildProps) -> impl Into<AnyElement<'static>> {
+        let show = props.show.load(Ordering::Relaxed);
+        element! {
+            Fragment {
+                #(show.then(|| element!(Text(content: "hi"))))
+            }
+        }
+    }
+
+    #[test]
+    fn test_child_removed_under_transparent_component_is_relaid_out() {
+        let show = Arc::new(AtomicBool::new(true));
+        let mut element = element! {
+            View(flex_direction: FlexDirection::Column) {
+                ConditionalChild(show: show.clone())
+                Text(content: "tail")
+            }
+        };
+        let helper = element.helper();
+        let mut tree = Tree::new(element.props_mut(), helper);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
+        show.store(false, Ordering::Relaxed);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "tail\n");
+    }
+
+    #[derive(Default, Props)]
+    struct ToggleLayoutProps {
+        step: Arc<AtomicUsize>,
+    }
+
+    struct ToggleLayout {
+        was_transparent: bool,
+    }
+
+    impl Component for ToggleLayout {
+        type Props<'a> = ToggleLayoutProps;
+
+        fn new(_: &Self::Props<'_>) -> Self {
+            Self {
+                was_transparent: false,
+            }
+        }
+
+        fn update(
+            &mut self,
+            props: &mut Self::Props<'_>,
+            _: Hooks,
+            updater: &mut ComponentUpdater,
+        ) {
+            let step = props.step.load(Ordering::Relaxed);
+            let transparent = step == 0;
+            updater.set_transparent_layout(transparent);
+            if !transparent && self.was_transparent {
+                updater.set_layout_style(Style::default());
+            }
+            self.was_transparent = transparent;
+            let content = if step < 2 { "hi" } else { "hi\nbye" };
+            updater.update_children([element!(Text(content: content))], None);
+        }
+    }
+
+    #[test]
+    fn child_grows_after_parent_stops_being_transparent() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let mut element = element! {
+            View(flex_direction: FlexDirection::Column) {
+                ToggleLayout(step: step.clone())
+                Text(content: "tail")
+            }
+        };
+        let helper = element.helper();
+        let mut tree = Tree::new(element.props_mut(), helper);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
+        step.store(1, Ordering::Relaxed);
+        assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
+        step.store(2, Ordering::Relaxed);
+        assert_eq!(
+            tree.render(None, None).canvas.to_string(),
+            "hi\nbye\ntail\n"
+        );
+    }
+
+    #[derive(Default, Props)]
+    struct DynamicMeasureProps {
+        height: Arc<AtomicUsize>,
+    }
+
+    #[derive(Default)]
+    struct DynamicMeasure {
+        initialized: bool,
+    }
+
+    impl Component for DynamicMeasure {
+        type Props<'a> = DynamicMeasureProps;
+
+        fn new(_: &Self::Props<'_>) -> Self {
+            Self::default()
+        }
+
+        fn update(
+            &mut self,
+            props: &mut Self::Props<'_>,
+            _: Hooks,
+            updater: &mut ComponentUpdater,
+        ) {
+            updater.set_layout_style(Style::default());
+            if !self.initialized {
+                let height = Arc::clone(&props.height);
+                updater.set_measure_func(Box::new(move |_, _, _| taffy::Size {
+                    width: 1.0,
+                    height: height.load(Ordering::Relaxed) as f32,
+                }));
+                self.initialized = true;
+            }
+        }
+    }
+
+    #[test]
+    fn test_reapplying_layout_style_invalidates_measurement() {
+        let height = Arc::new(AtomicUsize::new(1));
+        let mut element = element!(DynamicMeasure(height: height.clone()));
+        let helper = element.helper();
+        let mut tree = Tree::new(element.props_mut(), helper);
+        assert_eq!(tree.render(None, None).canvas.height(), 1);
+        height.store(2, Ordering::Relaxed);
+        assert_eq!(tree.render(None, None).canvas.height(), 2);
+    }
+
+    #[derive(Default, Props)]
+    struct ChangingLayoutProps {
+        frame: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn ChangingLayout(props: &ChangingLayoutProps) -> impl Into<AnyElement<'static>> {
+        let frame = props.frame.load(Ordering::Relaxed);
+        let items: &[&str] = match frame {
+            0 | 1 => &["a", "b", "c"],
+            2 => &["c", "b", "a"],
+            3 => &["c", "a"],
+            _ => &["a"],
+        };
+
+        element! {
+            View(width: if frame == 0 { 3 } else { 1 }, flex_wrap: FlexWrap::Wrap) {
+                #(items.iter().map(|item| element!(Text(key: *item, content: *item))))
+            }
+        }
+    }
+
+    #[test]
+    fn test_changed_layout_is_recomputed() {
+        let frame = Arc::new(AtomicUsize::new(0));
+        let mut element = element!(ChangingLayout(frame: frame.clone()));
+        let helper = element.helper();
+        let mut tree = Tree::new(element.props_mut(), helper);
+        let canvases: Vec<_> = (0..5)
+            .map(|i| {
+                frame.store(i, Ordering::Relaxed);
+                tree.render(None, None).canvas.to_string()
+            })
+            .collect();
+        assert_eq!(
+            canvases,
+            ["abc\n", "a\nb\nc\n", "c\nb\na\n", "c\na\n", "a\n"]
+        );
+    }
+
+    #[component]
+    fn TextInFunctionComponent() -> impl Into<AnyElement<'static>> {
+        element!(Text(content: "hello world", wrap: TextWrap::Wrap))
+    }
+
+    fn assert_unchanged_update_does_not_invalidate_layout(mut element: impl ElementExt) {
+        let helper = element.helper();
+        let mut tree = Tree::new(element.props_mut(), helper);
+        tree.render(Some(20), None);
+        tree.update(Some(20), None);
+        assert!(!tree.layout_engine.dirty(tree.wrapper_node_id).unwrap());
+    }
+
+    #[test]
+    fn test_unchanged_update_of_views_does_not_invalidate_layout() {
+        assert_unchanged_update_does_not_invalidate_layout(element! {
+            View(width: 10, flex_direction: FlexDirection::Column) {
+                View(border_style: BorderStyle::Round) {
+                    Text(content: "hello world", wrap: TextWrap::Wrap)
+                    View(flex_grow: 1.0)
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_unchanged_update_of_text_inputs_does_not_invalidate_layout() {
+        for auto_grow in [false, true] {
+            let mut element = element! {
+                View(width: 10, height: 2) {
+                    TextInput(value: "hello", multiline: true, auto_grow: auto_grow)
+                }
+            };
+            let helper = element.helper();
+            let mut tree = Tree::new(element.props_mut(), helper);
+            // The first draw supplies the width used to wrap the input.
+            tree.render(Some(20), None);
+            tree.render(Some(20), None);
+            tree.update(Some(20), None);
+            assert!(!tree.layout_engine.dirty(tree.wrapper_node_id).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_unchanged_update_of_transparent_layouts_does_not_invalidate_layout() {
+        assert_unchanged_update_does_not_invalidate_layout(element! {
+            View(width: 10, flex_direction: FlexDirection::Column) {
+                View {
+                    TextInFunctionComponent
+                    View(flex_grow: 1.0)
+                }
+                Fragment {
+                    Text(content: "in a fragment")
+                }
+            }
+        });
+    }
+
+    fn computed_layout_engine() -> (LayoutEngine, NodeId, NodeId) {
+        let mut layout_engine = LayoutEngine::new();
+        let child = layout_engine.new_leaf(Style::default()).unwrap();
+        let parent = layout_engine
+            .new_with_children(Style::default(), &[child])
+            .unwrap();
+        layout_engine
+            .compute_layout(
+                parent,
+                taffy::Size {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+            )
+            .unwrap();
+        (layout_engine, parent, child)
+    }
+
+    #[test]
+    fn test_set_style_if_changed() {
+        let (mut layout_engine, parent, child) = computed_layout_engine();
+        set_style_if_changed(&mut layout_engine, child, Style::default());
+        assert!(!layout_engine.dirty(child).unwrap());
+        assert!(!layout_engine.dirty(parent).unwrap());
+
+        let style = Style {
+            display: Display::None,
+            ..Default::default()
+        };
+        set_style_if_changed(&mut layout_engine, child, style.clone());
+        assert!(layout_engine.dirty(child).unwrap());
+        assert_eq!(*layout_engine.style(child).unwrap(), style);
+    }
+
+    #[test]
+    fn test_set_children_if_changed() {
+        let (mut layout_engine, parent, child) = computed_layout_engine();
+        set_children_if_changed(&mut layout_engine, parent, &[child]);
+        assert!(!layout_engine.dirty(parent).unwrap());
+
+        let other = layout_engine.new_leaf(Style::default()).unwrap();
+        set_children_if_changed(&mut layout_engine, parent, &[child, other]);
+        assert!(layout_engine.dirty(parent).unwrap());
+        assert_eq!(layout_engine.children(parent).unwrap(), [child, other]);
+    }
+
     async fn await_send_future<F: Future<Output = io::Result<()>> + Send>(f: F) {
         f.await.unwrap();
     }
@@ -682,7 +1106,7 @@ mod tests {
 
     #[component]
     fn AlwaysDirty(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut renders = hooks.use_state(|| 0_i32);
         let mut saw_key = hooks.use_state(|| false);
         hooks.use_terminal_events(move |event| {
@@ -755,7 +1179,7 @@ mod tests {
 
     #[component]
     fn AsyncTickerContainer(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let child_ticks = hooks.use_state(|| 0);
         let mut tick = hooks.use_state(|| 0);
 

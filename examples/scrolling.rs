@@ -7,15 +7,15 @@ struct Props<'a> {
 
 #[component]
 fn Example<'a>(props: &Props<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let mut system = hooks.use_context_mut::<SystemContext>();
-    let mut should_exit = hooks.use_state(|| false);
+    let system = hooks.use_context::<SystemContext>();
     let mut mouse_captured = hooks.use_state(|| false);
 
     hooks.use_terminal_events({
+        let system = system.clone();
         move |event| match event {
             TerminalEvent::Key(KeyEvent { code, kind, .. }) if kind != KeyEventKind::Release => {
                 match code {
-                    KeyCode::Char('q') => should_exit.set(true),
+                    KeyCode::Char('q') => system.exit(),
                     KeyCode::Char('m') => mouse_captured.set(!mouse_captured.get()),
                     _ => {}
                 }
@@ -23,10 +23,6 @@ fn Example<'a>(props: &Props<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'sta
             _ => {}
         }
     });
-
-    if should_exit.get() {
-        system.exit();
-    }
 
     system.set_mouse_capture(mouse_captured.get());
 

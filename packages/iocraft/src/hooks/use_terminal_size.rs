@@ -36,7 +36,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let (width, height) = hooks.use_terminal_size();
 
         if width == 100 && height == 40 {

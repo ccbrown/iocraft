@@ -5,9 +5,8 @@ use std::time::Duration;
 #[component]
 fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (width, height) = hooks.use_terminal_size();
-    let mut system = hooks.use_context_mut::<SystemContext>();
-    let mut time = hooks.use_state(|| Local::now());
-    let mut should_exit = hooks.use_state(|| false);
+    let system = hooks.use_context::<SystemContext>().clone();
+    let mut time = hooks.use_state(Local::now);
 
     hooks.use_future(async move {
         loop {
@@ -18,19 +17,14 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     hooks.use_terminal_events({
         move |event| match event {
-            TerminalEvent::Key(KeyEvent { code, kind, .. }) if kind != KeyEventKind::Release => {
-                match code {
-                    KeyCode::Char('q') => should_exit.set(true),
-                    _ => {}
-                }
-            }
+            TerminalEvent::Key(KeyEvent {
+                code: KeyCode::Char('q'),
+                kind,
+                ..
+            }) if kind != KeyEventKind::Release => system.exit(),
             _ => {}
         }
     });
-
-    if should_exit.get() {
-        system.exit();
-    }
 
     element! {
         View(

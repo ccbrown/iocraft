@@ -209,7 +209,7 @@ fn Calculator(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         if clear_on_number.get() {
             expr.set("0.".to_string());
             clear_on_number.set(false);
-        } else if expr.read().chars().last() != Some('.') {
+        } else if !expr.read().ends_with('.') {
             expr.set(expr.to_string() + ".");
         }
     };
@@ -339,15 +339,14 @@ fn Calculator(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 #[component]
 fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (width, height) = hooks.use_terminal_size();
-    let mut system = hooks.use_context_mut::<SystemContext>();
-    let mut should_exit = hooks.use_state(|| false);
-    let mut theme = hooks.use_state(|| Theme::default());
+    let system = hooks.use_context::<SystemContext>().clone();
+    let mut theme = hooks.use_state(Theme::default);
 
     hooks.use_terminal_events({
         move |event| match event {
             TerminalEvent::Key(KeyEvent { code, kind, .. }) if kind != KeyEventKind::Release => {
                 match code {
-                    KeyCode::Char('q') => should_exit.set(true),
+                    KeyCode::Char('q') => system.exit(),
                     KeyCode::Char('t') => theme.set(theme.get().toggled()),
                     _ => {}
                 }
@@ -355,10 +354,6 @@ fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             _ => {}
         }
     });
-
-    if should_exit.get() {
-        system.exit();
-    }
 
     element! {
         View(

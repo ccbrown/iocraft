@@ -7,9 +7,11 @@ const FACE: &str = "👾";
 
 #[component]
 fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>();
     let mut x = hooks.use_state(|| 0);
     let mut y = hooks.use_state(|| 0);
+    // Exiting via state rather than calling `system.exit()` from the event handler lets us render
+    // one final "Goodbye!" frame before the render loop exits.
     let mut should_exit = hooks.use_state(|| false);
 
     hooks.use_terminal_events({

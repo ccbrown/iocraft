@@ -24,7 +24,7 @@ mod private {
 ///
 /// #[component]
 /// fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-///     let mut system = hooks.use_context_mut::<SystemContext>();
+///     let system = hooks.use_context::<SystemContext>();
 ///     let mut x = hooks.use_state(|| 0);
 ///     let mut y = hooks.use_state(|| 0);
 ///     let mut should_exit = hooks.use_state(|| false);
@@ -216,7 +216,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut should_exit = hooks.use_state(|| false);
         hooks.use_terminal_events(move |_event| {
             should_exit.set(true);
@@ -248,8 +248,31 @@ mod tests {
     }
 
     #[component]
+    fn ExitFromHandler(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context::<SystemContext>().clone();
+        hooks.use_terminal_events(move |_event| system.exit());
+        element!(Text(content: "waiting"))
+    }
+
+    #[apply(test!)]
+    async fn test_exit_from_handler() {
+        let events = stream::iter(vec![TerminalEvent::Key(KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+        })])
+        .chain(stream::pending());
+        let canvases: Vec<_> = element!(ExitFromHandler)
+            .mock_terminal_render_loop(MockTerminalConfig::with_events(events))
+            .collect()
+            .await;
+        let actual = canvases.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(actual, vec!["waiting\n"]);
+    }
+
+    #[component]
     fn MyClickableComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut should_exit = hooks.use_state(|| false);
         hooks.use_local_terminal_events(move |event| {
             if let TerminalEvent::FullscreenMouse(FullscreenMouseEvent {
