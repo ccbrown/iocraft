@@ -392,16 +392,20 @@ pub fn ScrollView<'a>(
 
             if let Some(delta) = delta {
                 let max = max_offset(content_height.get(), vh.get());
+                let stored_offset = scroll_offset.get();
                 let current_offset = if auto_scroll && !user_scrolled_up.get() {
                     max
                 } else {
-                    scroll_offset.get()
+                    stored_offset
                 };
                 let new_offset = clamp_offset(
                     current_offset.saturating_add(delta),
                     content_height.get(),
                     vh.get(),
                 );
+                if new_offset == current_offset && new_offset == stored_offset {
+                    return;
+                }
                 scroll_offset.set(new_offset);
 
                 if auto_scroll {
@@ -766,6 +770,100 @@ mod tests {
     fn test_auto_scroll_state_ignores_input_when_scroll_range_is_zero() {
         assert!(user_scrolled_up_after_scroll(true, 0, 0, 0));
         assert!(!user_scrolled_up_after_scroll(false, 0, 0, 0));
+    }
+
+    #[apply(test!)]
+    async fn clamped_wheel_input_does_not_redraw() {
+        use futures::FutureExt;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::Relaxed},
+            Arc,
+        };
+
+        #[derive(Default, Props)]
+        struct ProbeProps {
+            auto_scroll: bool,
+            draws: Arc<AtomicUsize>,
+        }
+
+        #[component]
+        fn Probe(mut hooks: Hooks, props: &ProbeProps) -> impl Into<AnyElement<'static>> {
+            struct CountDraws(Arc<AtomicUsize>);
+            impl Hook for CountDraws {
+                fn pre_component_draw(&mut self, _: &mut ComponentDrawer) {
+                    self.0.fetch_add(1, Relaxed);
+                }
+            }
+            hooks.use_hook(|| CountDraws(Arc::clone(&props.draws)));
+            let mut auto_scroll = hooks.use_state(|| props.auto_scroll);
+            hooks.use_terminal_events(move |event| {
+                if matches!(
+                    event,
+                    TerminalEvent::Key(KeyEvent {
+                        code: KeyCode::Char('t'),
+                        ..
+                    })
+                ) {
+                    auto_scroll.set(false);
+                }
+            });
+            element! {
+                View(width: 10, height: 2) {
+                    ScrollView(auto_scroll: auto_scroll.get(), scroll_step: Some(1)) {
+                        Text(content: "First\nSecond\nThird\nFourth")
+                    }
+                }
+            }
+        }
+
+        for (auto_scroll, clamped, moving) in [
+            (false, MouseEventKind::ScrollUp, MouseEventKind::ScrollDown),
+            (true, MouseEventKind::ScrollDown, MouseEventKind::ScrollUp),
+        ] {
+            let draws = Arc::new(AtomicUsize::new(0));
+            let (sender, events) = futures::channel::mpsc::unbounded();
+            let mut app = element!(Probe(auto_scroll, draws: Arc::clone(&draws)));
+            let mut frames = std::pin::pin!(
+                app.mock_terminal_render_loop(MockTerminalConfig::with_events(events))
+            );
+            frames.next().await.unwrap();
+            while frames.next().now_or_never().flatten().is_some() {}
+            let send = |kind| {
+                sender
+                    .unbounded_send(TerminalEvent::FullscreenMouse(FullscreenMouseEvent::new(
+                        kind, 1, 1,
+                    )))
+                    .unwrap();
+            };
+            let mut assert_no_frame = |message| {
+                for _ in 0..4 {
+                    assert!(frames.next().now_or_never().is_none(), "{message}");
+                }
+            };
+            if auto_scroll {
+                send(clamped);
+                assert_no_frame("synchronizing the stored offset moved the viewport");
+            }
+            let before = draws.load(Relaxed);
+            send(clamped);
+            assert_no_frame("clamped wheel input moved the viewport");
+            assert_eq!(draws.load(Relaxed), before);
+            if auto_scroll {
+                sender
+                    .unbounded_send(TerminalEvent::Key(KeyEvent::new(
+                        KeyEventKind::Press,
+                        KeyCode::Char('t'),
+                    )))
+                    .unwrap();
+                assert_no_frame("disabling auto-scroll moved the viewport");
+                assert!(draws.load(Relaxed) > before);
+            }
+
+            let before = draws.load(Relaxed);
+            send(moving);
+            frames.next().await.unwrap();
+            assert!(draws.load(Relaxed) > before);
+        }
     }
 
     #[apply(test!)]
