@@ -615,16 +615,13 @@ impl<'a> Tree<'a> {
 
         // Output may have been queued since the last render pass, e.g. by a future that queued
         // output and then requested an exit.
-        let mut messages = self.system_context.take_output();
+        let messages = self.system_context.take_output();
         if !messages.is_empty() {
             term.synchronized_update(|term| {
                 term.clear_canvas()?;
-                // Printing may queue more output, which would otherwise wait for a render pass that
-                // will never happen.
-                while !messages.is_empty() {
-                    let _ = term.print_above(&messages);
-                    messages = self.system_context.take_output();
-                }
+                // XXX: Output queued while this is printed is dropped. Draining repeatedly would
+                // hang if printing always queues more output.
+                let _ = term.print_above(&messages);
                 if let Some(canvas) = &prev_canvas {
                     term.write_canvas(None, canvas)?;
                 }

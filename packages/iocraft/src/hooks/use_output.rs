@@ -235,9 +235,11 @@ mod tests {
         stdout: Option<StdoutHandle>,
         events: Vec<String>,
         fail_prints: bool,
+        queue_on_every_print: bool,
     }
 
-    /// Records terminal operations. The first batch of output it prints causes it to queue more.
+    /// Records terminal operations. The first batch of output it prints causes it to queue more,
+    /// as does every batch if `queue_on_every_print` is set.
     struct RecordingBackend(Arc<Mutex<Trace>>);
 
     impl TerminalBackend for RecordingBackend {
@@ -255,12 +257,13 @@ mod tests {
         fn print_above(&mut self, messages: &[Passthrough<'_>]) -> io::Result<()> {
             let (nested, fail) = {
                 let mut trace = self.0.lock().unwrap();
-                let is_first = !trace.events.iter().any(|e| e.starts_with("print"));
+                let queue_more = trace.queue_on_every_print
+                    || !trace.events.iter().any(|e| e.starts_with("print"));
                 for message in messages {
                     trace.events.push(format!("print {}", message.content));
                 }
                 (
-                    is_first.then(|| trace.stdout.clone()).flatten(),
+                    queue_more.then(|| trace.stdout.clone()).flatten(),
                     trace.fail_prints,
                 )
             };
@@ -278,17 +281,14 @@ mod tests {
         }
     }
 
-    fn run_with_recording_backend<F, E>(fail_prints: bool, make_element: F) -> Vec<String>
+    fn run_with_recording_backend<F, E>(trace: Trace, make_element: F) -> Vec<String>
     where
         F: FnOnce(Arc<Mutex<Trace>>) -> E + Send + 'static,
         E: ElementExt + Send,
     {
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let trace = Arc::new(Mutex::new(Trace {
-                fail_prints,
-                ..Default::default()
-            }));
+            let trace = Arc::new(Mutex::new(trace));
             let mut element = make_element(trace.clone());
             smol::block_on(
                 element
@@ -349,7 +349,8 @@ mod tests {
 
     #[test]
     fn test_output_is_written_before_the_canvas() {
-        let events = run_with_recording_backend(false, |trace| element!(TraceComponent(trace)));
+        let events =
+            run_with_recording_backend(Trace::default(), |trace| element!(TraceComponent(trace)));
         // Output queued while rendering is written in the same pass. Output queued while
         // printing is written in the next pass.
         assert_eq!(
@@ -367,7 +368,13 @@ mod tests {
 
     #[test]
     fn test_output_errors_do_not_end_the_render_loop() {
-        let events = run_with_recording_backend(true, |trace| element!(TraceComponent(trace)));
+        let events = run_with_recording_backend(
+            Trace {
+                fail_prints: true,
+                ..Default::default()
+            },
+            |trace| element!(TraceComponent(trace)),
+        );
         assert_eq!(
             events,
             [
@@ -384,14 +391,24 @@ mod tests {
     #[test]
     fn test_output_queued_before_exit_is_written() {
         let events = run_with_recording_backend(
-            false,
+            Trace::default(),
             |trace| element!(TraceComponent(trace, exit_from_future: true)),
         );
-        // Output queued while printing the final output is written too.
-        assert_eq!(
-            events,
-            ["write", "clear", "print done", "print nested", "write"]
+        // Output queued while printing the final output is dropped.
+        assert_eq!(events, ["write", "clear", "print done", "write"]);
+    }
+
+    #[test]
+    fn test_exit_when_printing_always_queues_output() {
+        let trace = Trace {
+            queue_on_every_print: true,
+            ..Default::default()
+        };
+        let events = run_with_recording_backend(
+            trace,
+            |trace| element!(TraceComponent(trace, exit_from_future: true)),
         );
+        assert_eq!(events, ["write", "clear", "print done", "write"]);
     }
 
     #[component]
@@ -405,7 +422,9 @@ mod tests {
 
     #[test]
     fn test_use_output_while_system_context_is_mutably_borrowed() {
-        let events = run_with_recording_backend(false, |_| element!(MutablyBorrowedSystemContext));
+        let events = run_with_recording_backend(Trace::default(), |_| {
+            element!(MutablyBorrowedSystemContext)
+        });
         assert_eq!(events, ["clear", "print borrowed", "write"]);
     }
 
@@ -432,7 +451,7 @@ mod tests {
 
     #[test]
     fn test_use_output_in_low_level_component() {
-        let events = run_with_recording_backend(false, |_| element!(LowLevelComponent));
+        let events = run_with_recording_backend(Trace::default(), |_| element!(LowLevelComponent));
         assert_eq!(events, ["clear", "print low level", "write"]);
     }
 
