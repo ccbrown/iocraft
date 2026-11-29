@@ -166,6 +166,7 @@ impl InstantiatedComponent {
         component_context_stack: &mut ContextStack<'_>,
         props: AnyProps,
     ) {
+        let system_context = context.system_context();
         let mut updater = ComponentUpdater::new(
             self.node_id,
             &mut self.children,
@@ -178,7 +179,12 @@ impl InstantiatedComponent {
         self.helper.update_component(
             &mut self.component,
             props,
-            Hooks::new(&mut self.hooks, self.first_update, terminal_size),
+            Hooks::new(
+                &mut self.hooks,
+                self.first_update,
+                terminal_size,
+                system_context,
+            ),
             &mut updater,
         );
         self.hooks.post_component_update(&mut updater);

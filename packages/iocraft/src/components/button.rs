@@ -125,7 +125,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut should_exit = hooks.use_state(|| false);
 
         if should_exit.get() {

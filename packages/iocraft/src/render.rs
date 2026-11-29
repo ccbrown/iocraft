@@ -25,8 +25,15 @@ use taffy::{
 
 pub(crate) struct UpdateContext<'a, 'w> {
     terminal: Option<&'a mut Terminal<'w>>,
+    system_context: &'a SystemContext,
     layout_engine: &'a mut LayoutEngine,
     did_clear_terminal_output: bool,
+}
+
+impl<'a> UpdateContext<'a, '_> {
+    pub fn system_context(&self) -> &'a SystemContext {
+        self.system_context
+    }
 }
 
 /// Provides information and operations that low level component implementations may need to
@@ -73,11 +80,6 @@ impl<'a, 'b, 'c, 'w> ComponentUpdater<'a, 'b, 'c, 'w> {
             }
             self.context.did_clear_terminal_output = true;
         }
-    }
-
-    /// Returns a mutable reference to the terminal, if we're in a terminal render loop.
-    pub(crate) fn terminal_mut(&mut self) -> Option<&mut Terminal<'w>> {
-        self.context.terminal.as_deref_mut()
     }
 
     pub(crate) fn terminal_size(&self) -> Option<(u16, u16)> {
@@ -431,8 +433,12 @@ impl<'a> Tree<'a> {
     fn update(&mut self, max_width: Option<usize>, terminal: Option<&mut Terminal<'_>>) -> bool {
         let mut wrapper_child_node_ids = vec![self.root_component.node_id()];
         let did_clear_terminal_output = {
+            // The context stack mutably borrows the tree's context, so components are given a
+            // separate handle to it as well.
+            let system_context = self.system_context.clone();
             let mut context = UpdateContext {
                 terminal,
+                system_context: &system_context,
                 layout_engine: &mut self.layout_engine,
                 did_clear_terminal_output: false,
             };
@@ -542,9 +548,20 @@ impl<'a> Tree<'a> {
             let terminal_size = term.size();
             term.synchronized_update(|mut term| {
                 let output = self.render(terminal_size.map(|(w, _)| w as usize), Some(&mut term));
-                if output.did_clear_terminal_output || prev_canvas.as_ref() != Some(&output.canvas)
-                {
-                    let prev = if output.did_clear_terminal_output {
+                // XXX: This must happen before the output queue is drained. Otherwise output queued
+                // in between could be left sitting in the queue without waking the loop.
+                self.system_context.clear_changes();
+                let mut did_clear_terminal_output = output.did_clear_terminal_output;
+                let messages = self.system_context.take_output();
+                if !messages.is_empty() {
+                    if !did_clear_terminal_output {
+                        term.clear_canvas()?;
+                        did_clear_terminal_output = true;
+                    }
+                    let _ = term.print_above(&messages);
+                }
+                if did_clear_terminal_output || prev_canvas.as_ref() != Some(&output.canvas) {
+                    let prev = if did_clear_terminal_output {
                         None
                     } else {
                         prev_canvas.as_ref()
@@ -567,9 +584,11 @@ impl<'a> Tree<'a> {
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
-            if let Either::Right((result, _)) =
-                select(self.root_component.wait().boxed(), term.wait().boxed()).await
-            {
+            let tree_changed = select(
+                self.root_component.wait().boxed(),
+                self.system_context.wait().boxed(),
+            );
+            if let Either::Right((result, _)) = select(tree_changed, term.wait().boxed()).await {
                 result?;
             }
             if self.system_context.should_exit() || term.received_ctrl_c() {
@@ -592,6 +611,22 @@ impl<'a> Tree<'a> {
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
+        }
+
+        // Output may have been queued since the last render pass, e.g. by a future that queued
+        // output and then requested an exit.
+        let messages = self.system_context.take_output();
+        if !messages.is_empty() {
+            term.synchronized_update(|term| {
+                term.clear_canvas()?;
+                // XXX: Output queued while this is printed is dropped. Draining repeatedly would
+                // hang if printing always queues more output.
+                let _ = term.print_above(&messages);
+                if let Some(canvas) = &prev_canvas {
+                    term.write_canvas(None, canvas)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -651,13 +686,68 @@ where
 mod tests {
     use super::*;
     use crate::prelude::*;
-    use core::future::Future;
+    use core::{future::Future, time::Duration};
     use macro_rules_attribute::apply;
     use smol_macros::test;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
+
+    #[derive(Props)]
+    struct MouseCaptureSetterProps {
+        #[iocraft(required)]
+        enabled: bool,
+        #[iocraft(required)]
+        renders: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn MouseCaptureSetter(
+        hooks: Hooks,
+        props: &MouseCaptureSetterProps,
+    ) -> impl Into<AnyElement<'static>> {
+        props.renders.fetch_add(1, Ordering::Relaxed);
+        hooks
+            .use_context::<SystemContext>()
+            .set_mouse_capture(props.enabled);
+        element!(View)
+    }
+
+    #[derive(Props)]
+    struct ConflictingMouseCaptureProps {
+        #[iocraft(required)]
+        renders: Arc<AtomicUsize>,
+    }
+
+    #[component]
+    fn ConflictingMouseCapture(
+        mut hooks: Hooks,
+        props: &ConflictingMouseCaptureProps,
+    ) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context::<SystemContext>().clone();
+        hooks.use_future(async move {
+            smol::Timer::after(Duration::from_millis(50)).await;
+            system.exit();
+        });
+        element! {
+            View {
+                MouseCaptureSetter(enabled: true, renders: props.renders.clone())
+                MouseCaptureSetter(enabled: false, renders: props.renders.clone())
+            }
+        }
+    }
+
+    #[apply(test!)]
+    async fn test_mouse_capture_changes_during_render_do_not_rerender() {
+        let renders = Arc::new(AtomicUsize::new(0));
+        element!(ConflictingMouseCapture(renders: renders.clone()))
+            .mock_terminal_render_loop(MockTerminalConfig::default())
+            .collect::<Vec<_>>()
+            .await;
+        // Each setter renders once for the initial pass.
+        assert_eq!(renders.load(Ordering::Relaxed), 2);
+    }
 
     #[derive(Default, Props)]
     struct MyInnerComponentProps {
@@ -678,7 +768,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut tick = hooks.use_state(|| 0);
 
         hooks.use_future(async move {
@@ -1016,7 +1106,7 @@ mod tests {
 
     #[component]
     fn AlwaysDirty(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut renders = hooks.use_state(|| 0_i32);
         let mut saw_key = hooks.use_state(|| false);
         hooks.use_terminal_events(move |event| {
@@ -1089,7 +1179,7 @@ mod tests {
 
     #[component]
     fn AsyncTickerContainer(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let child_ticks = hooks.use_state(|| 0);
         let mut tick = hooks.use_state(|| 0);
 

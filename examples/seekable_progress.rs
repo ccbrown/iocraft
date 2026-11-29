@@ -35,8 +35,7 @@ fn SeekBar(mut hooks: Hooks, props: &mut SeekBarProps) -> impl Into<AnyElement<'
 #[component]
 fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut percent = hooks.use_state(|| 25u16);
-    let mut quit = hooks.use_state(|| false);
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>().clone();
     let (width, _) = hooks.use_terminal_size();
 
     hooks.use_terminal_events(move |event| {
@@ -45,16 +44,12 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 match code {
                     KeyCode::Left => percent.set(percent.get().saturating_sub(5)),
                     KeyCode::Right => percent.set((percent.get() + 5).min(100)),
-                    KeyCode::Char('q') => quit.set(true),
+                    KeyCode::Char('q') => system.exit(),
                     _ => {}
                 }
             }
         }
     });
-
-    if quit.get() {
-        system.exit();
-    }
 
     element! {
         View(width, justify_content: JustifyContent::Center) {

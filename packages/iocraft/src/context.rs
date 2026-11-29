@@ -1,41 +1,138 @@
+use crate::backend::Passthrough;
 use core::{
     any::Any,
     cell::{Ref, RefCell, RefMut},
+    future::poll_fn,
     mem,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    task::{Poll, Waker},
 };
+use std::sync::{Arc, Mutex};
+
+const MOUSE_CAPTURE_UNSET: u8 = 0;
+const MOUSE_CAPTURE_DISABLED: u8 = 1;
+const MOUSE_CAPTURE_ENABLED: u8 = 2;
+
+#[derive(Default)]
+struct SystemContextInner {
+    should_exit: AtomicBool,
+    mouse_capture: AtomicU8,
+    output: Mutex<Vec<Passthrough<'static>>>,
+    has_changed: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
 
 /// The system context, which is always available to all components.
+///
+/// The context is a cheap handle that can be cloned and moved into event handlers or futures.
+///
+/// # Example
+///
+/// ```
+/// # use iocraft::prelude::*;
+/// #[component]
+/// fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+///     let system = hooks.use_context::<SystemContext>().clone();
+///
+///     hooks.use_terminal_events(move |event| match event {
+///         TerminalEvent::Key(KeyEvent { code: KeyCode::Char('q'), .. }) => system.exit(),
+///         _ => {}
+///     });
+///
+///     element! {
+///         Text(content: "Press \"q\" to quit.")
+///     }
+/// }
+/// ```
+#[derive(Clone)]
 pub struct SystemContext {
-    should_exit: bool,
-    mouse_capture: Option<bool>,
+    inner: Arc<SystemContextInner>,
 }
 
 impl SystemContext {
     pub(crate) fn new() -> Self {
         Self {
-            should_exit: false,
-            mouse_capture: None,
+            inner: Arc::default(),
         }
     }
 
-    /// If called from a component that is being dynamically rendered, this will cause the render
-    /// loop to exit and return to the caller after the current render pass.
-    pub fn exit(&mut self) {
-        self.should_exit = true;
+    /// Causes a dynamic render loop to exit and return to the caller.
+    ///
+    /// If called while a component is rendering, the current render pass is completed before
+    /// exiting. Otherwise, such as when called from an event handler or future, the loop exits
+    /// without starting another render pass, so any state changes made alongside the call will not
+    /// be displayed. To render a final frame before exiting, set some state instead and call this
+    /// method from the component when that state is observed.
+    pub fn exit(&self) {
+        if !self.inner.should_exit.swap(true, Ordering::Relaxed) {
+            self.notify();
+        }
     }
 
     pub(crate) fn should_exit(&self) -> bool {
-        self.should_exit
+        self.inner.should_exit.load(Ordering::Relaxed)
     }
 
     /// Toggles mouse capture on the terminal. If called from a component that is being dynamically
     /// rendered, mouse capture will be enabled or disabled after the current render pass.
-    pub fn set_mouse_capture(&mut self, enabled: bool) {
-        self.mouse_capture = Some(enabled);
+    pub fn set_mouse_capture(&self, enabled: bool) {
+        let value = if enabled {
+            MOUSE_CAPTURE_ENABLED
+        } else {
+            MOUSE_CAPTURE_DISABLED
+        };
+        if self.inner.mouse_capture.swap(value, Ordering::Relaxed) != value {
+            self.notify();
+        }
     }
 
     pub(crate) fn mouse_capture(&self) -> Option<bool> {
-        self.mouse_capture
+        match self.inner.mouse_capture.load(Ordering::Relaxed) {
+            MOUSE_CAPTURE_UNSET => None,
+            value => Some(value == MOUSE_CAPTURE_ENABLED),
+        }
+    }
+
+    pub(crate) fn queue_output(&self, message: Passthrough<'static>) {
+        self.inner.output.lock().unwrap().push(message);
+        self.notify();
+    }
+
+    pub(crate) fn take_output(&self) -> Vec<Passthrough<'static>> {
+        mem::take(&mut *self.inner.output.lock().unwrap())
+    }
+
+    fn notify(&self) {
+        self.inner.has_changed.store(true, Ordering::Release);
+        // XXX: The lock must be released before waking, since wakers may queue output themselves.
+        let waker = self.inner.waker.lock().unwrap().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Discards pending change notifications. The render loop calls this after each render pass,
+    /// before applying the context's state, so that changes made during the pass don't trigger
+    /// another one.
+    pub(crate) fn clear_changes(&self) {
+        self.inner.has_changed.swap(false, Ordering::Acquire);
+    }
+
+    /// Resolves once a change has been made since the last time this resolved.
+    pub(crate) async fn wait(&self) {
+        poll_fn(|cx| {
+            let waker = cx.waker().clone();
+            // XXX: The replaced waker must be dropped after the lock is released, since dropping
+            // it may queue output.
+            let prev_waker = self.inner.waker.lock().unwrap().replace(waker);
+            drop(prev_waker);
+            if self.inner.has_changed.swap(false, Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 }
 
@@ -152,5 +249,66 @@ impl<'a> ContextStack<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::Output;
+    use core::task::Context as TaskContext;
+    use futures::{task::noop_waker, FutureExt};
+    use std::{
+        panic::{RefUnwindSafe, UnwindSafe},
+        task::Wake,
+    };
+
+    #[test]
+    fn test_waker_can_queue_output_when_dropped() {
+        struct QueueOnDrop(SystemContext);
+
+        #[allow(clippy::manual_noop_waker)]
+        impl Wake for QueueOnDrop {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for QueueOnDrop {
+            fn drop(&mut self) {
+                self.0.queue_output(Passthrough {
+                    stream: Output::Stdout,
+                    content: "dropped".into(),
+                    newline: true,
+                });
+            }
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let system = SystemContext::new();
+            let waker = Waker::from(Arc::new(QueueOnDrop(system.clone())));
+            let mut wait = system.wait().boxed();
+            assert!(wait
+                .poll_unpin(&mut TaskContext::from_waker(&waker))
+                .is_pending());
+            drop(waker);
+            // Replacing the registered waker drops its last reference.
+            assert!(wait
+                .poll_unpin(&mut TaskContext::from_waker(&noop_waker()))
+                .is_ready());
+            sender.send(system.take_output().len()).unwrap();
+        });
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dropping a waker must not deadlock"),
+            1
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn test_system_context_auto_traits() {
+        fn assert_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
+        assert_traits::<SystemContext>();
     }
 }

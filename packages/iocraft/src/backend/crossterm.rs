@@ -867,7 +867,7 @@ mod tests {
 
     #[component]
     fn UseOutputComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let (stdout, stderr) = hooks.use_output();
         stdout.println("Hello, world!");
         stderr.println("Hello, error!");

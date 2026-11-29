@@ -4,8 +4,7 @@ use std::time::Duration;
 #[component]
 fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (stdout, stderr) = hooks.use_output();
-    let mut system = hooks.use_context_mut::<SystemContext>();
-    let mut should_exit = hooks.use_state(|| false);
+    let system = hooks.use_context::<SystemContext>().clone();
 
     hooks.use_future(async move {
         stdout.println("Hello from iocraft to stdout!");
@@ -17,12 +16,9 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             stdout.print(".");
         }
         stdout.println("\nDone!");
-        should_exit.set(true);
+        system.exit();
     });
 
-    if *should_exit.read() {
-        system.exit();
-    }
     element! {
         View(border_style: BorderStyle::Round, border_color: Color::Green) {
             Text(content: "Hello, use_output!")
