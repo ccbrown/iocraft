@@ -17,12 +17,11 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     hooks.use_terminal_events({
         move |event| match event {
-            TerminalEvent::Key(KeyEvent { code, kind, .. }) if kind != KeyEventKind::Release => {
-                match code {
-                    KeyCode::Char('q') => system.exit(),
-                    _ => {}
-                }
-            }
+            TerminalEvent::Key(KeyEvent {
+                code: KeyCode::Char('q'),
+                kind,
+                ..
+            }) if kind != KeyEventKind::Release => system.exit(),
             _ => {}
         }
     });

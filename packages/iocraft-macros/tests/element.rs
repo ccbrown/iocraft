@@ -285,3 +285,47 @@ fn drop_props() {
     let e = element!(DropComponent(name: "foo"));
     assert_eq!(e.props.name, "foo");
 }
+
+#[derive(Debug, Default, PartialEq)]
+struct FromF64(f64);
+
+impl From<f64> for FromF64 {
+    fn from(value: f64) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Props)]
+struct FloatComponentProps {
+    a: f32,
+    b: Option<f32>,
+    c: f64,
+    d: FromF64,
+    r#type: f32,
+    #[iocraft(required)]
+    required: f32,
+}
+
+struct FloatComponent;
+
+impl Component for FloatComponent {
+    type Props<'a> = FloatComponentProps;
+
+    fn new(_props: &Self::Props<'_>) -> Self {
+        Self
+    }
+}
+
+#[test]
+#[deny(warnings)]
+fn float_literals() {
+    let e = element! {
+        FloatComponent(a: 1.5, b: -2.5, c: 3.5, d: 4.5, r#type: -5.5, required: 6.5)
+    };
+    assert_eq!(e.props.a, 1.5);
+    assert_eq!(e.props.b, Some(-2.5));
+    assert_eq!(e.props.c, 3.5);
+    assert_eq!(e.props.d, FromF64(4.5));
+    assert_eq!(e.props.r#type, -5.5);
+    assert_eq!(e.props.required, 6.5);
+}

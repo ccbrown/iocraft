@@ -82,6 +82,33 @@ pub unsafe trait Props: Send + Sync {}
 #[doc(hidden)]
 pub struct RequiredPropSet<T>(pub T);
 
+/// Used by the `element!` macro to give unsuffixed float literals the property's type when it is
+/// `f32`. Otherwise, rustc infers them via a deprecated fallback because of the `impl Into<f32>`
+/// setter parameter.
+///
+/// The macro calls `(&FloatLiteral(marker)).__iocraft_float_literal(lit)`, so method resolution
+/// prefers [`FloatLiteralF32`] when it applies and uses [`FloatLiteralAny`] otherwise.
+#[doc(hidden)]
+pub struct FloatLiteral<T>(pub PhantomData<T>);
+
+#[doc(hidden)]
+pub trait FloatLiteralF32 {
+    fn __iocraft_float_literal(&self, value: f32) -> f32 {
+        value
+    }
+}
+
+impl FloatLiteralF32 for FloatLiteral<f32> {}
+
+#[doc(hidden)]
+pub trait FloatLiteralAny {
+    fn __iocraft_float_literal<V>(&self, value: V) -> V {
+        value
+    }
+}
+
+impl<T> FloatLiteralAny for &FloatLiteral<T> {}
+
 #[doc(hidden)]
 #[derive(Clone, Copy, iocraft_macros::Props, Default)]
 pub struct NoProps;
