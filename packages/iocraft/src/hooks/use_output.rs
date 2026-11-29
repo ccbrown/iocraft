@@ -1,9 +1,4 @@
-use crate::{backend::Passthrough, element::Output, ComponentUpdater, Hook, Hooks};
-use core::{
-    pin::Pin,
-    task::{Context, Poll, Waker},
-};
-use std::sync::{Arc, Mutex};
+use crate::{backend::Passthrough, element::Output, hooks::UseContext, Hooks, SystemContext};
 
 mod private {
     pub trait Sealed {}
@@ -50,192 +45,132 @@ pub trait UseOutput: private::Sealed {
 
 impl UseOutput for Hooks<'_, '_> {
     fn use_output(&mut self) -> (StdoutHandle, StderrHandle) {
-        let output = self.use_hook(UseOutputImpl::default);
-        (output.use_stdout(), output.use_stderr())
+        let system = self.use_context::<SystemContext>().clone();
+        (
+            StdoutHandle {
+                system: system.clone(),
+            },
+            StderrHandle { system },
+        )
     }
 }
 
-#[derive(Default)]
-struct UseOutputState {
-    queue: Vec<Passthrough<'static>>,
-    waker: Option<Waker>,
-}
-
-impl UseOutputState {
-    fn push(&mut self, stream: Output, mut content: String, mut newline: bool) -> Option<Waker> {
-        if !newline && content.ends_with('\n') {
-            // Move the trailing newline into the flag so the backend chooses
-            // the line terminator (see `Passthrough`).
+fn passthrough(stream: Output, mut content: String, mut newline: bool) -> Passthrough<'static> {
+    if !newline && content.ends_with('\n') {
+        // Move the trailing newline into the flag so the backend chooses
+        // the line terminator (see `Passthrough`).
+        content.pop();
+        if content.ends_with('\r') {
             content.pop();
-            if content.ends_with('\r') {
-                content.pop();
-            }
-            newline = true;
         }
-        self.queue.push(Passthrough {
-            stream,
-            content: content.into(),
-            newline,
-        });
-        self.waker.take()
+        newline = true;
+    }
+    Passthrough {
+        stream,
+        content: content.into(),
+        newline,
     }
 }
 
-fn queue_output<S: ToString>(state: &Mutex<UseOutputState>, stream: Output, msg: S, newline: bool) {
+fn queue_output<S: ToString>(system: &SystemContext, stream: Output, msg: S, newline: bool) {
+    // XXX: Formatting must happen before the queue is locked, since `Display` implementations may
+    // write output themselves.
     let content = msg.to_string();
-    let waker = {
-        let mut state = state.lock().unwrap();
-        state.push(stream, content, newline)
-    };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+    system.queue_output(passthrough(stream, content, newline));
 }
 
 /// A handle to write to stdout, obtained from [`UseOutput::use_output`].
 #[derive(Clone)]
 pub struct StdoutHandle {
-    state: Arc<Mutex<UseOutputState>>,
+    system: SystemContext,
 }
 
 impl StdoutHandle {
     /// Queues a message to be written asynchronously to stdout, above the rendered component
     /// output.
     pub fn println<S: ToString>(&self, msg: S) {
-        queue_output(&self.state, Output::Stdout, msg, true);
+        queue_output(&self.system, Output::Stdout, msg, true);
     }
 
     /// Queues a message to be written asynchronously to stdout without a newline, above the
     /// rendered component output.
     pub fn print<S: ToString>(&self, msg: S) {
-        queue_output(&self.state, Output::Stdout, msg, false);
+        queue_output(&self.system, Output::Stdout, msg, false);
     }
 }
 
 /// A handle to write to stderr, obtained from [`UseOutput::use_output`].
 #[derive(Clone)]
 pub struct StderrHandle {
-    state: Arc<Mutex<UseOutputState>>,
+    system: SystemContext,
 }
 
 impl StderrHandle {
     /// Queues a message to be written asynchronously to stderr, above the rendered component
     /// output.
     pub fn println<S: ToString>(&self, msg: S) {
-        queue_output(&self.state, Output::Stderr, msg, true);
+        queue_output(&self.system, Output::Stderr, msg, true);
     }
 
     /// Queues a message to be written asynchronously to stderr without a newline, above the
     /// rendered component output.
     pub fn print<S: ToString>(&self, msg: S) {
-        queue_output(&self.state, Output::Stderr, msg, false);
-    }
-}
-
-#[derive(Default)]
-struct UseOutputImpl {
-    state: Arc<Mutex<UseOutputState>>,
-    pending: Vec<Passthrough<'static>>,
-}
-
-impl Hook for UseOutputImpl {
-    fn poll_change(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
-        let mut state = self.state.lock().unwrap();
-        if state.queue.is_empty() {
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
-    }
-
-    fn post_component_update(&mut self, updater: &mut ComponentUpdater) {
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.queue.is_empty() || updater.terminal_mut().is_none() {
-                return;
-            }
-            std::mem::swap(&mut self.pending, &mut state.queue);
-        }
-        updater.clear_terminal_output();
-        let _ = updater.terminal_mut().unwrap().print_above(&self.pending);
-        self.pending.clear();
-    }
-}
-
-impl UseOutputImpl {
-    pub fn use_stdout(&mut self) -> StdoutHandle {
-        StdoutHandle {
-            state: self.state.clone(),
-        }
-    }
-
-    pub fn use_stderr(&mut self) -> StderrHandle {
-        StderrHandle {
-            state: self.state.clone(),
-        }
+        queue_output(&self.system, Output::Stderr, msg, false);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::task::noop_waker;
-
-    #[test]
-    fn test_use_output_polling() {
-        let mut use_output = UseOutputImpl::default();
-        assert_eq!(
-            Pin::new(&mut use_output)
-                .poll_change(&mut core::task::Context::from_waker(&noop_waker())),
-            Poll::Pending
-        );
-
-        let stdout = use_output.use_stdout();
-        stdout.println("Hello, world!");
-        assert_eq!(
-            Pin::new(&mut use_output)
-                .poll_change(&mut core::task::Context::from_waker(&noop_waker())),
-            Poll::Ready(())
-        );
-
-        let stderr = use_output.use_stderr();
-        stderr.println("Hello, error!");
-        assert_eq!(
-            Pin::new(&mut use_output)
-                .poll_change(&mut core::task::Context::from_waker(&noop_waker())),
-            Poll::Ready(())
-        );
-
-        // Test print methods
-        stdout.print("Hello, ");
-        stdout.print("world!");
-        stderr.print("Error: ");
-        stderr.print("test");
-        stderr.print("Warning: ");
-        stderr.print("print test");
-        assert_eq!(
-            Pin::new(&mut use_output)
-                .poll_change(&mut core::task::Context::from_waker(&noop_waker())),
-            Poll::Ready(())
-        );
-    }
+    use crate::prelude::*;
+    use futures::{stream, stream::BoxStream, task::noop_waker, FutureExt, StreamExt};
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+        task::{Context, Waker},
+    };
 
     #[test]
     fn test_print_trailing_newline_normalization() {
-        let mut state = UseOutputState::default();
-        let _ = state.push(Output::Stdout, "done\n".to_string(), false);
-        let _ = state.push(Output::Stdout, "crlf\r\n".to_string(), false);
-        let _ = state.push(Output::Stdout, "blank\n\n".to_string(), true);
+        let done = passthrough(Output::Stdout, "done\n".to_string(), false);
+        let crlf = passthrough(Output::Stdout, "crlf\r\n".to_string(), false);
+        let blank = passthrough(Output::Stdout, "blank\n\n".to_string(), true);
 
         // A trailing newline in no-newline content moves into the flag.
-        assert_eq!(state.queue[0].content, "done");
-        assert!(state.queue[0].newline);
-        assert_eq!(state.queue[1].content, "crlf");
-        assert!(state.queue[1].newline);
+        assert_eq!(done.content, "done");
+        assert!(done.newline);
+        assert_eq!(crlf.content, "crlf");
+        assert!(crlf.newline);
         // println content is left untouched; its newlines are intentional.
-        assert_eq!(state.queue[2].content, "blank\n\n");
-        assert!(state.queue[2].newline);
+        assert_eq!(blank.content, "blank\n\n");
+        assert!(blank.newline);
+    }
+
+    #[test]
+    fn test_output_wakes_render_loop() {
+        let system = SystemContext::new();
+        let stdout = StdoutHandle {
+            system: system.clone(),
+        };
+        let stderr = StderrHandle {
+            system: system.clone(),
+        };
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(system.wait().boxed().poll_unpin(&mut cx).is_pending());
+        stdout.println("Hello, world!");
+        assert!(system.wait().boxed().poll_unpin(&mut cx).is_ready());
+        stderr.print("Error: ");
+        assert!(system.wait().boxed().poll_unpin(&mut cx).is_ready());
+        assert!(system.wait().boxed().poll_unpin(&mut cx).is_pending());
+
+        let messages: Vec<_> = system
+            .take_output()
+            .into_iter()
+            .map(|message| message.content.to_string())
+            .collect();
+        assert_eq!(messages, ["Hello, world!", "Error: "]);
     }
 
     #[test]
@@ -256,17 +191,22 @@ mod tests {
 
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let mut output = UseOutputImpl::default();
-            let stdout = output.use_stdout();
-            let stderr = output.use_stderr();
-            output.state.lock().unwrap().waker =
-                Some(Waker::from(Arc::new(WriteOnWake(stdout.clone()))));
+            let system = SystemContext::new();
+            let stdout = StdoutHandle {
+                system: system.clone(),
+            };
+            let stderr = StderrHandle {
+                system: system.clone(),
+            };
+            let waker = Waker::from(Arc::new(WriteOnWake(stdout.clone())));
+            assert!(system
+                .wait()
+                .boxed()
+                .poll_unpin(&mut Context::from_waker(&waker))
+                .is_pending());
             stdout.println(NestedMessage(stderr));
-            let messages: Vec<_> = output
-                .state
-                .lock()
-                .unwrap()
-                .queue
+            let messages: Vec<_> = system
+                .take_output()
                 .iter()
                 .map(|message| {
                     (
@@ -290,122 +230,173 @@ mod tests {
         worker.join().unwrap();
     }
 
-    #[test]
-    fn test_backend_output_is_flushed_on_the_next_update() {
-        use crate::prelude::*;
-        use futures::{stream, stream::BoxStream, StreamExt};
-        use std::io;
+    #[derive(Default)]
+    struct Trace {
+        stdout: Option<StdoutHandle>,
+        events: Vec<String>,
+        fail_prints: bool,
+    }
 
-        #[derive(Default)]
-        struct Trace {
-            stdout: Option<StdoutHandle>,
-            batches: Vec<Vec<String>>,
-            ready_after_flush: Vec<bool>,
+    /// Records terminal operations. The first batch of output it prints causes it to queue more.
+    struct RecordingBackend(Arc<Mutex<Trace>>);
+
+    impl TerminalBackend for RecordingBackend {
+        fn clear_canvas(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().events.push("clear".to_string());
+            Ok(())
         }
 
-        struct RecordingBackend(Arc<Mutex<Trace>>);
+        fn write_canvas(&mut self, prev: Option<&Canvas>, _: &Canvas) -> io::Result<()> {
+            let event = if prev.is_some() { "diff" } else { "write" };
+            self.0.lock().unwrap().events.push(event.to_string());
+            Ok(())
+        }
 
-        impl TerminalBackend for RecordingBackend {
-            fn clear_canvas(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-
-            fn write_canvas(&mut self, _: Option<&Canvas>, _: &Canvas) -> io::Result<()> {
-                Ok(())
-            }
-
-            fn print_above(&mut self, messages: &[Passthrough<'_>]) -> io::Result<()> {
-                let nested = {
-                    let mut trace = self.0.lock().unwrap();
-                    trace.batches.push(
-                        messages
-                            .iter()
-                            .map(|message| message.content.to_string())
-                            .collect(),
-                    );
-                    (trace.batches.len() == 1).then(|| trace.stdout.as_ref().unwrap().clone())
-                };
-                if let Some(stdout) = nested {
-                    stdout.println("nested");
+        fn print_above(&mut self, messages: &[Passthrough<'_>]) -> io::Result<()> {
+            let (nested, fail) = {
+                let mut trace = self.0.lock().unwrap();
+                let is_first = !trace.events.iter().any(|e| e.starts_with("print"));
+                for message in messages {
+                    trace.events.push(format!("print {}", message.content));
                 }
-                Ok(())
+                (
+                    is_first.then(|| trace.stdout.clone()).flatten(),
+                    trace.fail_prints,
+                )
+            };
+            if let Some(stdout) = nested {
+                stdout.println("nested");
             }
-
-            fn event_stream(
-                &mut self,
-            ) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
-                Ok(stream::pending().boxed())
+            if fail {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
+            Ok(())
         }
 
-        struct FlushProbe {
-            output: UseOutputImpl,
-            trace: Arc<Mutex<Trace>>,
-            updates: usize,
+        fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
+            Ok(stream::pending().boxed())
         }
+    }
 
-        impl Hook for FlushProbe {
-            fn poll_change(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<()> {
-                Pin::new(&mut self.get_mut().output).poll_change(cx)
-            }
-
-            fn post_component_update(&mut self, updater: &mut ComponentUpdater) {
-                self.output.post_component_update(updater);
-                let ready = Pin::new(&mut self.output)
-                    .poll_change(&mut core::task::Context::from_waker(&noop_waker()))
-                    .is_ready();
-                self.trace.lock().unwrap().ready_after_flush.push(ready);
-            }
-        }
-
-        #[derive(Default, Props)]
-        struct FlushProps {
-            trace: Arc<Mutex<Trace>>,
-        }
-
-        #[component]
-        fn FlushingComponent(
-            mut hooks: Hooks,
-            props: &FlushProps,
-        ) -> impl Into<AnyElement<'static>> {
-            let trace = props.trace.clone();
-            let probe = hooks.use_hook(move || {
-                let mut output = UseOutputImpl::default();
-                let stdout = output.use_stdout();
-                trace.lock().unwrap().stdout = Some(stdout.clone());
-                stdout.println("outer");
-                FlushProbe {
-                    output,
-                    trace,
-                    updates: 0,
-                }
-            });
-            probe.updates += 1;
-            if probe.updates == 2 {
-                hooks.use_context_mut::<SystemContext>().exit();
-            }
-            element!(Text(content: "frame"))
-        }
-
+    fn run_with_recording_backend<F>(fail_prints: bool, make_element: F) -> Vec<String>
+    where
+        F: FnOnce(Arc<Mutex<Trace>>) -> Element<'static, TraceComponent> + Send + 'static,
+    {
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let trace = Arc::new(Mutex::new(Trace::default()));
-            let backend = RecordingBackend(trace.clone());
-            let mut element = element!(FlushingComponent(trace: trace.clone()));
-            smol::block_on(element.render_loop().backend(backend)).unwrap();
-            let mut trace = trace.lock().unwrap();
+            let trace = Arc::new(Mutex::new(Trace {
+                fail_prints,
+                ..Default::default()
+            }));
+            let mut element = make_element(trace.clone());
+            smol::block_on(
+                element
+                    .render_loop()
+                    .backend(RecordingBackend(trace.clone())),
+            )
+            .unwrap();
             sender
-                .send((
-                    std::mem::take(&mut trace.batches),
-                    std::mem::take(&mut trace.ready_after_flush),
-                ))
+                .send(std::mem::take(&mut trace.lock().unwrap().events))
                 .unwrap();
         });
-        let (batches, ready) = receiver
+        let events = receiver
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("backend output must not deadlock");
-        assert_eq!(batches, [vec!["outer"], vec!["nested"]]);
-        assert_eq!(ready, [true, false]);
+            .expect("render loop must exit");
         worker.join().unwrap();
+        events
+    }
+
+    struct RenderCount(usize);
+
+    impl Hook for RenderCount {}
+
+    #[derive(Default, Props)]
+    struct TraceComponentProps {
+        trace: Arc<Mutex<Trace>>,
+        exit_from_future: bool,
+    }
+
+    #[component]
+    fn TraceComponent(
+        mut hooks: Hooks,
+        props: &TraceComponentProps,
+    ) -> impl Into<AnyElement<'static>> {
+        let (stdout, _) = hooks.use_output();
+        let system = hooks.use_context::<SystemContext>().clone();
+        let renders = hooks.use_hook(|| RenderCount(0));
+        renders.0 += 1;
+        let renders = renders.0;
+
+        if renders == 1 {
+            props.trace.lock().unwrap().stdout = Some(stdout.clone());
+        }
+        if props.exit_from_future {
+            hooks.use_future(async move {
+                stdout.println("done");
+                system.exit();
+            });
+        } else {
+            if renders == 1 {
+                stdout.println("outer");
+            }
+            if renders == 2 {
+                system.exit();
+            }
+        }
+        element!(Text(content: "frame"))
+    }
+
+    #[test]
+    fn test_output_is_written_before_the_canvas() {
+        let events = run_with_recording_backend(false, |trace| element!(TraceComponent(trace)));
+        // Output queued while rendering is written in the same pass. Output queued while
+        // printing is written in the next pass.
+        assert_eq!(
+            events,
+            [
+                "clear",
+                "print outer",
+                "write",
+                "clear",
+                "print nested",
+                "write"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_output_errors_do_not_end_the_render_loop() {
+        let events = run_with_recording_backend(true, |trace| element!(TraceComponent(trace)));
+        assert_eq!(
+            events,
+            [
+                "clear",
+                "print outer",
+                "write",
+                "clear",
+                "print nested",
+                "write"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_output_queued_before_exit_is_written() {
+        let events = run_with_recording_backend(
+            false,
+            |trace| element!(TraceComponent(trace, exit_from_future: true)),
+        );
+        // Output queued while printing the final output is written too.
+        assert_eq!(
+            events,
+            ["write", "clear", "print done", "print nested", "write"]
+        );
+    }
+
+    #[test]
+    fn test_handle_auto_traits() {
+        fn assert_traits<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_traits::<StdoutHandle>();
+        assert_traits::<StderrHandle>();
     }
 }

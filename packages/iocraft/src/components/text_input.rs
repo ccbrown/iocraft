@@ -870,7 +870,7 @@ mod tests {
 
     #[component]
     fn TestInput(mut hooks: Hooks, props: &TestInputProps) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut value = hooks.use_state(|| props.initial_value.to_string());
         let mut handle = hooks.use_ref_default::<TextInputHandle>();
         let cursor = props.cursor;
@@ -931,7 +931,7 @@ mod tests {
         mut hooks: Hooks,
         props: &DeferredInputProps,
     ) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut value = hooks.use_state(|| props.initial_value.to_string());
         let mut pending = hooks.use_state(|| None::<String>);
         let mut handle = hooks.use_ref_default::<TextInputHandle>();
@@ -1282,7 +1282,7 @@ mod tests {
 
     #[component]
     fn MyComponent(mut hooks: Hooks, props: &MyComponentProps) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut value = hooks.use_state(|| props.initial_value.clone());
         let mut handle = hooks.use_ref_default::<TextInputHandle>();
         let requested_cursor_offset = props.requested_cursor_offset;
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[component]
     fn MyMultilineComponent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut value = hooks.use_state(|| "".to_string());
 
         if value.read().contains("!") {

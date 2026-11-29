@@ -207,9 +207,8 @@ enum WeatherState {
 
 #[component]
 fn Weather(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let mut system = hooks.use_context_mut::<SystemContext>();
+    let system = hooks.use_context::<SystemContext>().clone();
     let mut state = hooks.use_state(|| WeatherState::Init);
-    let mut should_exit = hooks.use_state(|| false);
 
     let load = hooks.use_async_handler(move |_: ()| async move {
         state.set(WeatherState::Loading);
@@ -223,7 +222,7 @@ fn Weather(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         move |event| match event {
             TerminalEvent::Key(KeyEvent { code, kind, .. }) if kind != KeyEventKind::Release => {
                 match code {
-                    KeyCode::Char('q') => should_exit.set(true),
+                    KeyCode::Char('q') => system.exit(),
                     KeyCode::Char('r') => load(()),
                     _ => {}
                 }
@@ -231,10 +230,6 @@ fn Weather(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             _ => {}
         }
     });
-
-    if should_exit.get() {
-        system.exit();
-    }
 
     element! {
         View(

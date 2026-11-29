@@ -561,7 +561,7 @@ mod tests {
 
     #[component]
     fn TestScrollView(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut done = hooks.use_state(|| false);
         let mut handle = hooks.use_ref_default::<ScrollViewHandle>();
 
@@ -678,7 +678,7 @@ mod tests {
     async fn test_scroll_view_content_shorter_than_viewport() {
         #[component]
         fn ShortContent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-            let mut system = hooks.use_context_mut::<SystemContext>();
+            let system = hooks.use_context::<SystemContext>();
             let mut done = hooks.use_state(|| false);
 
             hooks.use_terminal_events(move |event| {
@@ -762,7 +762,7 @@ mod tests {
     async fn test_auto_scroll_ignores_input_when_content_is_shorter_than_viewport() {
         #[component]
         fn ShortAutoScrollContent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-            let mut system = hooks.use_context_mut::<SystemContext>();
+            let system = hooks.use_context::<SystemContext>();
             let mut done = hooks.use_state(|| false);
 
             hooks.use_terminal_events(move |event| {
@@ -819,7 +819,7 @@ mod tests {
     async fn test_scroll_view_auto_scroll() {
         #[component]
         fn AutoScrollContent(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-            let mut system = hooks.use_context_mut::<SystemContext>();
+            let system = hooks.use_context::<SystemContext>();
             let mut done = hooks.use_state(|| false);
 
             hooks.use_terminal_events(move |event| {
@@ -932,7 +932,7 @@ mod tests {
     async fn test_scroll_view_no_scrollbar_when_disabled() {
         #[component]
         fn NoScrollbar(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-            let mut system = hooks.use_context_mut::<SystemContext>();
+            let system = hooks.use_context::<SystemContext>();
             let mut done = hooks.use_state(|| false);
 
             hooks.use_terminal_events(move |event| {

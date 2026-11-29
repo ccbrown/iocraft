@@ -88,7 +88,7 @@ mod tests {
 
     #[component]
     fn TestCheckbox(mut hooks: Hooks, props: &TestCheckboxProps) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut checked = hooks.use_state(|| false);
 
         if checked.get() {
@@ -108,7 +108,7 @@ mod tests {
 
     #[component]
     fn UnfocusedCheckbox(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut checked = hooks.use_state(|| false);
         let mut event_received = hooks.use_state(|| false);
 

@@ -118,7 +118,7 @@ mod tests {
         mut hooks: Hooks,
         props: &ReentrantHandlerProps,
     ) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let done = hooks.use_state(|| false);
         let weak_slot = Arc::downgrade(&props.slot);
         let completed = props.completed.clone();
@@ -204,7 +204,7 @@ mod tests {
 
     #[component]
     fn Cancellation(mut hooks: Hooks, props: &CancellationProps) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let started = hooks.use_state(|| false);
         let active_tasks = props.active_tasks.clone();
         let handler = hooks.use_async_handler(move |()| {
@@ -256,7 +256,7 @@ mod tests {
         mut hooks: Hooks,
         props: &CallbackCompletionProps,
     ) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
+        let system = hooks.use_context::<SystemContext>();
         let mut completed = hooks.use_state(|| 0);
         let handler = hooks.use_async_handler(move |()| async move {
             completed += 1;
