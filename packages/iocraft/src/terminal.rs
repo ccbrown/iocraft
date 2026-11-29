@@ -3,7 +3,7 @@ use crate::canvas::Canvas;
 use crate::element::Output;
 use futures::{
     channel::mpsc,
-    future::pending,
+    future::{pending, Future},
     stream::{self, BoxStream, Stream, StreamExt},
 };
 use std::{
@@ -260,6 +260,13 @@ impl<'a> Terminal<'a> {
         self.inner.set_fullscreen(enabled)
     }
 
+    pub async fn suspend<T>(&mut self, work: impl Future<Output = T>) -> io::Result<T> {
+        let suspension = Suspension::begin(self)?;
+        let result = work.await;
+        suspension.finish()?;
+        Ok(result)
+    }
+
     pub fn ignore_ctrl_c(&mut self) {
         self.ignore_ctrl_c = true;
     }
@@ -397,6 +404,217 @@ impl Drop for SynchronizedUpdate<'_, '_> {
         if let Some(inner) = self.inner.as_deref_mut() {
             let _ = inner.inner.end_frame();
         }
+    }
+}
+
+struct Suspension<'a, 'b> {
+    terminal: Option<&'a mut Terminal<'b>>,
+    had_event_stream: bool,
+    previous_size: Option<(u16, u16)>,
+}
+
+impl<'a, 'b> Suspension<'a, 'b> {
+    fn begin(terminal: &'a mut Terminal<'b>) -> io::Result<Self> {
+        let previous_size = terminal.size();
+        let had_event_stream = terminal.event_stream.take().is_some();
+        terminal.inner.suspend()?;
+        Ok(Self {
+            terminal: Some(terminal),
+            had_event_stream,
+            previous_size,
+        })
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.restore()
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let Some(terminal) = self.terminal.take() else {
+            return Ok(());
+        };
+        terminal.inner.resume()?;
+        if self.had_event_stream {
+            terminal.event_stream = Some(terminal.inner.event_stream()?);
+            terminal.refresh_size();
+            if let Some((width, height)) = terminal
+                .size()
+                .filter(|size| Some(*size) != self.previous_size)
+            {
+                terminal.dispatch_event(TerminalEvent::Resize(width, height));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Suspension<'_, '_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod suspension_tests {
+    use super::*;
+    use futures::{future, FutureExt};
+
+    type Calls = Arc<Mutex<Vec<&'static str>>>;
+
+    struct RecordDrop(Calls, &'static str);
+
+    impl Drop for RecordDrop {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push(self.1);
+        }
+    }
+
+    #[derive(Default)]
+    struct Backend {
+        calls: Calls,
+        failure: &'static str,
+        reported_size: Arc<Mutex<Option<(u16, u16)>>>,
+        size: Option<(u16, u16)>,
+    }
+
+    impl Backend {
+        fn call(&self, method: &'static str) -> io::Result<()> {
+            let mut calls = self.calls.lock().unwrap();
+            let fails = self.failure == method && !calls.is_empty();
+            calls.push(method);
+            if fails {
+                Err(io::Error::other(method))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl TerminalBackend for Backend {
+        fn refresh_size(&mut self) {
+            self.size = *self.reported_size.lock().unwrap();
+        }
+
+        fn size(&self) -> Option<(u16, u16)> {
+            self.size
+        }
+
+        fn clear_canvas(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_canvas(&mut self, _: Option<&Canvas>, _: &Canvas) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn print_above(&mut self, _: &[Passthrough<'_>]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn suspend(&mut self) -> io::Result<()> {
+            self.call("suspend")
+        }
+
+        fn resume(&mut self) -> io::Result<()> {
+            self.call("resume")
+        }
+
+        fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
+            self.call("events")?;
+            let input = RecordDrop(Arc::clone(&self.calls), "drop input");
+            Ok(stream::poll_fn(move |_| {
+                let _ = &input;
+                Poll::Pending
+            })
+            .boxed())
+        }
+    }
+
+    #[test]
+    fn suspension_releases_and_reclaims_input() {
+        let complete = [
+            "events",
+            "drop input",
+            "suspend",
+            "editor",
+            "resume",
+            "events",
+        ];
+        for (failure, expected) in [
+            ("", &complete[..]),
+            ("suspend", &complete[..3]),
+            ("resume", &complete[..5]),
+            ("events", &complete[..]),
+            ("editor", &complete[..]),
+        ] {
+            let calls = Calls::default();
+            let mut terminal = Terminal::with_backend(Box::new(Backend {
+                calls: Arc::clone(&calls),
+                failure,
+                ..Backend::default()
+            }));
+            terminal.events().unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                smol::block_on(terminal.suspend(async {
+                    calls.lock().unwrap().push("editor");
+                    assert_ne!(failure, "editor", "editor panicked");
+                    "edited draft"
+                }))
+            }));
+            match failure {
+                "" => assert_eq!(result.unwrap().unwrap(), "edited draft"),
+                "editor" => assert!(result.is_err()),
+                _ => assert_eq!(result.unwrap().unwrap_err().to_string(), failure),
+            }
+            assert_eq!(*calls.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dropping_suspension_drops_the_work_before_reopening_input() {
+        let calls = Calls::default();
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            calls: Arc::clone(&calls),
+            ..Backend::default()
+        }));
+        terminal.events().unwrap();
+        let work = RecordDrop(Arc::clone(&calls), "drop editor");
+        let mut suspension = Box::pin(terminal.suspend(async move {
+            let _work = work;
+            future::pending::<()>().await;
+        }));
+        assert!(suspension.as_mut().now_or_never().is_none());
+        assert_eq!(*calls.lock().unwrap(), ["events", "drop input", "suspend"]);
+        drop(suspension);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "events",
+                "drop input",
+                "suspend",
+                "drop editor",
+                "resume",
+                "events"
+            ]
+        );
+    }
+
+    #[test]
+    fn suspension_dispatches_a_resize_on_resume() {
+        let size = Arc::new(Mutex::new(Some((100, 24))));
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            reported_size: Arc::clone(&size),
+            size: Some((100, 24)),
+            ..Backend::default()
+        }));
+        let mut events = terminal.events().unwrap();
+        smol::block_on(terminal.suspend(async { *size.lock().unwrap() = Some((60, 14)) })).unwrap();
+        assert!(matches!(
+            events.next().now_or_never(),
+            Some(Some(TerminalEvent::Resize(60, 14)))
+        ));
+        smol::block_on(terminal.suspend(future::ready(()))).unwrap();
+        assert!(events.next().now_or_never().is_none());
     }
 }
 
