@@ -541,6 +541,7 @@ impl<'a> Tree<'a> {
     }
 
     async fn terminal_render_loop(&mut self, mut term: Terminal<'_>) -> io::Result<()> {
+        let suspensions = self.system_context.open_terminal_suspensions();
         let mut prev_canvas: Option<Canvas> = None;
         let mut mouse_capture_enabled: Option<bool> = None;
         loop {
@@ -584,15 +585,40 @@ impl<'a> Tree<'a> {
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
             }
-            let tree_changed = select(
-                self.root_component.wait().boxed(),
-                self.system_context.wait().boxed(),
-            );
-            if let Either::Right((result, _)) = select(tree_changed, term.wait().boxed()).await {
-                result?;
+            if !suspensions.has_pending() {
+                let tree_changed = select(
+                    self.root_component.wait().boxed(),
+                    self.system_context.wait().boxed(),
+                );
+                if let Either::Right((result, _)) = select(tree_changed, term.wait().boxed()).await
+                {
+                    result?;
+                }
             }
             if self.system_context.should_exit() || term.received_ctrl_c() {
                 break;
+            }
+            if let Some(request) = suspensions.take() {
+                if let Some(work) = request() {
+                    let complete = term.suspend(work).await?;
+                    suspensions.finish();
+                    prev_canvas = None;
+                    complete();
+                    if self.system_context.should_exit() {
+                        break;
+                    }
+                    // Hooks need to see the resize queued during resume before the first frame.
+                    poll_fn(|cx| {
+                        let _ = std::pin::pin!(self.root_component.wait()).poll_unpin(cx);
+                        Poll::Ready(())
+                    })
+                    .await;
+                    if self.system_context.should_exit() {
+                        break;
+                    }
+                    continue;
+                }
+                suspensions.finish();
             }
             // poll input again to prevent a busy component from starving it
             // XXX: This must use the task's real waker, not `now_or_never`. crossterm's
@@ -681,6 +707,9 @@ where
         output,
     }
 }
+
+#[cfg(test)]
+mod suspension_tests;
 
 #[cfg(test)]
 mod tests {
