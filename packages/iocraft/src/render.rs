@@ -1,6 +1,6 @@
 use crate::{
     canvas::{Canvas, CanvasSubviewMut},
-    component::{ComponentHelperExt, Components, InstantiatedComponent},
+    component::{Components, InstantiatedComponent},
     context::{Context, ContextStack, SystemContext},
     element::ElementExt,
     multimap::AppendOnlyMultimap,
@@ -413,7 +413,9 @@ struct RenderOutput {
 }
 
 impl<'a> Tree<'a> {
-    fn new(mut props: AnyProps<'a>, helper: Box<dyn ComponentHelperExt>) -> Self {
+    fn new(element: &'a mut impl ElementExt) -> Self {
+        let helper = element.helper();
+        let mut props = element.props_mut();
         let mut layout_engine = TaffyTree::new();
         let root_node_id = layout_engine
             .new_leaf_with_context(Style::default(), LayoutEngineNodeContext::default())
@@ -475,11 +477,11 @@ impl<'a> Tree<'a> {
         did_clear_terminal_output
     }
 
-    fn render(
+    fn update_and_layout(
         &mut self,
         max_width: Option<usize>,
         terminal: Option<&mut Terminal<'_>>,
-    ) -> RenderOutput {
+    ) -> (Size<f32>, bool) {
         let did_clear_terminal_output = self.update(max_width, terminal);
 
         self.layout_engine
@@ -504,10 +506,16 @@ impl<'a> Tree<'a> {
             .layout_engine
             .layout(self.wrapper_node_id)
             .expect("we should be able to get the wrapper layout");
-        let mut canvas = Canvas::new(
-            wrapper_layout.size.width as _,
-            wrapper_layout.size.height as _,
-        );
+        (wrapper_layout.size, did_clear_terminal_output)
+    }
+
+    fn render(
+        &mut self,
+        max_width: Option<usize>,
+        terminal: Option<&mut Terminal<'_>>,
+    ) -> RenderOutput {
+        let (size, did_clear_terminal_output) = self.update_and_layout(max_width, terminal);
+        let mut canvas = Canvas::new(size.width as _, size.height as _);
         let root_layout = self
             .layout_engine
             .layout(self.root_component.node_id())
@@ -524,9 +532,9 @@ impl<'a> Tree<'a> {
             },
             clip_rect: Rect {
                 left: 0,
-                right: wrapper_layout.size.width as _,
+                right: size.width as _,
                 top: 0,
-                bottom: wrapper_layout.size.height as _,
+                bottom: size.height as _,
             },
             context: DrawContext {
                 layout_engine: &self.layout_engine,
@@ -660,19 +668,20 @@ impl<'a> Tree<'a> {
     }
 }
 
-pub(crate) fn render<E: ElementExt>(mut e: E, max_width: Option<usize>) -> Canvas {
-    let h = e.helper();
-    let mut tree = Tree::new(e.props_mut(), h);
-    tree.render(max_width, None).canvas
+pub(crate) fn render<E: ElementExt>(element: &mut E, max_width: Option<usize>) -> Canvas {
+    Tree::new(element).render(max_width, None).canvas
+}
+
+pub(crate) fn measure<E: ElementExt>(element: &mut E, max_width: Option<usize>) -> (usize, usize) {
+    let (size, _) = Tree::new(element).update_and_layout(max_width, None);
+    (size.width as usize, size.height as usize)
 }
 
 pub(crate) async fn terminal_render_loop<E>(e: &mut E, term: Terminal<'_>) -> io::Result<()>
 where
     E: ElementExt,
 {
-    let h = e.helper();
-    let mut tree = Tree::new(e.props_mut(), h);
-    tree.terminal_render_loop(term).await
+    Tree::new(e).terminal_render_loop(term).await
 }
 
 pub(crate) struct MockTerminalRenderLoop<'a> {
@@ -858,8 +867,7 @@ mod tests {
                 Text(content: "tail")
             }
         };
-        let helper = element.helper();
-        let mut tree = Tree::new(element.props_mut(), helper);
+        let mut tree = Tree::new(&mut element);
         assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
         show.store(false, Ordering::Relaxed);
         assert_eq!(tree.render(None, None).canvas.to_string(), "tail\n");
@@ -910,8 +918,7 @@ mod tests {
                 Text(content: "tail")
             }
         };
-        let helper = element.helper();
-        let mut tree = Tree::new(element.props_mut(), helper);
+        let mut tree = Tree::new(&mut element);
         assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
         step.store(1, Ordering::Relaxed);
         assert_eq!(tree.render(None, None).canvas.to_string(), "hi\ntail\n");
@@ -961,8 +968,7 @@ mod tests {
     fn test_reapplying_layout_style_invalidates_measurement() {
         let height = Arc::new(AtomicUsize::new(1));
         let mut element = element!(DynamicMeasure(height: height.clone()));
-        let helper = element.helper();
-        let mut tree = Tree::new(element.props_mut(), helper);
+        let mut tree = Tree::new(&mut element);
         assert_eq!(tree.render(None, None).canvas.height(), 1);
         height.store(2, Ordering::Relaxed);
         assert_eq!(tree.render(None, None).canvas.height(), 2);
@@ -994,8 +1000,7 @@ mod tests {
     fn test_changed_layout_is_recomputed() {
         let frame = Arc::new(AtomicUsize::new(0));
         let mut element = element!(ChangingLayout(frame: frame.clone()));
-        let helper = element.helper();
-        let mut tree = Tree::new(element.props_mut(), helper);
+        let mut tree = Tree::new(&mut element);
         let canvases: Vec<_> = (0..5)
             .map(|i| {
                 frame.store(i, Ordering::Relaxed);
@@ -1014,8 +1019,7 @@ mod tests {
     }
 
     fn assert_unchanged_update_does_not_invalidate_layout(mut element: impl ElementExt) {
-        let helper = element.helper();
-        let mut tree = Tree::new(element.props_mut(), helper);
+        let mut tree = Tree::new(&mut element);
         tree.render(Some(20), None);
         tree.update(Some(20), None);
         assert!(!tree.layout_engine.dirty(tree.wrapper_node_id).unwrap());
@@ -1041,8 +1045,7 @@ mod tests {
                     TextInput(value: "hello", multiline: true, auto_grow: auto_grow)
                 }
             };
-            let helper = element.helper();
-            let mut tree = Tree::new(element.props_mut(), helper);
+            let mut tree = Tree::new(&mut element);
             // The first draw supplies the width used to wrap the input.
             tree.render(Some(20), None);
             tree.render(Some(20), None);
