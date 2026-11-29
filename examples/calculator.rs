@@ -209,7 +209,7 @@ fn Calculator(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         if clear_on_number.get() {
             expr.set("0.".to_string());
             clear_on_number.set(false);
-        } else if expr.read().chars().last() != Some('.') {
+        } else if !expr.read().ends_with('.') {
             expr.set(expr.to_string() + ".");
         }
     };
@@ -340,7 +340,7 @@ fn Calculator(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (width, height) = hooks.use_terminal_size();
     let system = hooks.use_context::<SystemContext>().clone();
-    let mut theme = hooks.use_state(|| Theme::default());
+    let mut theme = hooks.use_state(Theme::default);
 
     hooks.use_terminal_events({
         move |event| match event {
