@@ -276,9 +276,8 @@ impl ComponentDrawer<'_> {
             .map(|position| position.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
     }
 
-    pub(crate) fn clip_rect(&self) -> Rect<u16> {
-        self.clip_rect
-            .map(|coordinate| coordinate.clamp(0, i64::from(u16::MAX)) as u16)
+    pub(crate) fn geometry(&self) -> (Point<i64>, Size<i64>, Rect<i64>) {
+        (self.node_position, self.node_size, self.clip_rect)
     }
 
     /// Gets the region of the canvas that the component should be drawn to.
