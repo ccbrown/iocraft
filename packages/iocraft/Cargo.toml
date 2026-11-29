@@ -48,3 +48,7 @@ harness = false
 [[bench]]
 name = "text"
 harness = false
+
+[[bench]]
+name = "visible_rect"
+harness = false
