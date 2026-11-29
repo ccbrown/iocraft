@@ -239,9 +239,9 @@ struct DrawContext<'a> {
 /// utilize during the draw phase.
 pub struct ComponentDrawer<'a> {
     node_id: NodeId,
-    node_position: Point<i16>,
-    node_size: Size<u16>,
-    clip_rect: Rect<u16>,
+    node_position: Point<i64>,
+    node_size: Size<i64>,
+    clip_rect: Rect<i64>,
     context: DrawContext<'a>,
 }
 
@@ -263,30 +263,29 @@ impl ComponentDrawer<'_> {
             .expect("we should be able to get the style")
     }
 
-    /// Gets the size of the component.
+    /// Gets the size of the component, clamped to `u16::MAX` on each axis.
     pub fn size(&self) -> Size<u16> {
         self.node_size
+            .map(|size| size.clamp(0, i64::from(u16::MAX)) as u16)
     }
 
     /// Gets the position of the component relative to the top left of the canvas.
+    /// Coordinates outside the range of `i16` are clamped.
     pub fn canvas_position(&self) -> Point<i16> {
         self.node_position
+            .map(|position| position.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
     }
 
     pub(crate) fn clip_rect(&self) -> Rect<u16> {
         self.clip_rect
+            .map(|coordinate| coordinate.clamp(0, i64::from(u16::MAX)) as u16)
     }
 
     /// Gets the region of the canvas that the component should be drawn to.
     pub fn canvas(&mut self) -> CanvasSubviewMut<'_> {
-        self.context.canvas.subview_mut(
-            self.node_position.x as _,
-            self.node_position.y as _,
-            self.clip_rect.left as _,
-            self.clip_rect.top as _,
-            self.clip_rect.right.saturating_sub(self.clip_rect.left) as _,
-            self.clip_rect.bottom.saturating_sub(self.clip_rect.top) as _,
-        )
+        self.context
+            .canvas
+            .subview_mut_with_clip(self.node_position, self.clip_rect)
     }
 
     /// Prepares to begin drawing a node by moving to the node's position and invoking the given
@@ -301,13 +300,16 @@ impl ComponentDrawer<'_> {
         self.node_id = node_id;
         let layout = self.layout();
         self.node_position = Point {
-            x: self.node_position.x + layout.location.x as i16,
-            y: self.node_position.y + layout.location.y as i16,
+            x: self
+                .node_position
+                .x
+                .saturating_add(layout.location.x as i64),
+            y: self
+                .node_position
+                .y
+                .saturating_add(layout.location.y as i64),
         };
-        self.node_size = Size {
-            width: layout.size.width as u16,
-            height: layout.size.height as u16,
-        };
+        self.node_size = layout.size.map(|size| size as i64);
         f(self);
         self.node_id = old_node_id;
         self.node_position = old_node_position;
@@ -315,7 +317,6 @@ impl ComponentDrawer<'_> {
     }
 
     /// Prepares to begin drawing a node's children by shrinking the clipping rectangle if necessary.
-    /// Clip arithmetic preserves the full unsigned layout size, even beyond i16::MAX.
     pub(crate) fn with_clip_rect_for_children<F>(&mut self, f: F)
     where
         F: FnOnce(&mut Self),
@@ -329,26 +330,29 @@ impl ComponentDrawer<'_> {
 
         let old_clip_rect = self.clip_rect;
         let layout = self.layout();
-        let boundary = |coordinate: i64| coordinate.clamp(0, i64::from(u16::MAX)) as u16;
         if overflow.x != Overflow::Visible {
-            let x = i64::from(self.node_position.x);
+            let x = self.node_position.x;
+            let width = self
+                .node_size
+                .width
+                .saturating_sub(layout.border.right as i64);
             self.clip_rect.left = self
                 .clip_rect
                 .left
-                .max(boundary(x + i64::from(layout.border.left as i32)));
-            self.clip_rect.right = self.clip_rect.right.min(boundary(
-                x + i64::from(self.node_size.width) - i64::from(layout.border.right as i32),
-            ));
+                .max(x.saturating_add(layout.border.left as i64));
+            self.clip_rect.right = self.clip_rect.right.min(x.saturating_add(width));
         }
         if overflow.y != Overflow::Visible {
-            let y = i64::from(self.node_position.y);
+            let y = self.node_position.y;
+            let height = self
+                .node_size
+                .height
+                .saturating_sub(layout.border.bottom as i64);
             self.clip_rect.top = self
                 .clip_rect
                 .top
-                .max(boundary(y + i64::from(layout.border.top as i32)));
-            self.clip_rect.bottom = self.clip_rect.bottom.min(boundary(
-                y + i64::from(self.node_size.height) - i64::from(layout.border.bottom as i32),
-            ));
+                .max(y.saturating_add(layout.border.top as i64));
+            self.clip_rect.bottom = self.clip_rect.bottom.min(y.saturating_add(height));
         }
         f(self);
         self.clip_rect = old_clip_rect;
@@ -514,14 +518,8 @@ impl<'a> Tree<'a> {
             .expect("we should be able to get the root layout");
         let mut drawer = ComponentDrawer {
             node_id: self.root_component.node_id(),
-            node_position: Point {
-                x: root_layout.location.x as _,
-                y: root_layout.location.y as _,
-            },
-            node_size: Size {
-                width: root_layout.size.width as _,
-                height: root_layout.size.height as _,
-            },
+            node_position: root_layout.location.map(|position| position as i64),
+            node_size: root_layout.size.map(|size| size as i64),
             clip_rect: Rect {
                 left: 0,
                 right: wrapper_layout.size.width as _,
@@ -1285,6 +1283,24 @@ mod tests {
         }
         .render(Some(10));
         assert_eq!(canvas.get_text(0, 1, 10, 1), "│short   │");
+    }
+
+    #[test]
+    fn test_tall_content_draws_through_nested_translated_clips() {
+        let canvas = element! {
+            View(width: 2, height: 4, overflow: Overflow::Hidden) {
+                View(position: Position::Absolute, top: -40000, width: 2, height: 80004) {
+                    View(position: Position::Absolute, top: -40000, width: 2, height: 80002, overflow: Overflow::Hidden) {
+                        Text(content: format!("{}a\nb\nc\nd", "\n".repeat(80000)))
+                        View(position: Position::Absolute, left: 1, top: 80001, width: 1, height: 1) {
+                            Text(content: "x")
+                        }
+                    }
+                }
+            }
+        }
+        .render(None);
+        assert_eq!(canvas.to_string(), "a\nbx\n\n\n");
     }
 
     #[test]
