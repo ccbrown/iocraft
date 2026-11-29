@@ -9,7 +9,6 @@ use futures::{
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    mem,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
@@ -158,7 +157,7 @@ impl Default for MockTerminalConfig {
 }
 
 struct MockTerminal {
-    config: MockTerminalConfig,
+    events: Arc<Mutex<BoxStream<'static, TerminalEvent>>>,
     output: mpsc::UnboundedSender<Canvas>,
 }
 
@@ -168,7 +167,7 @@ impl MockTerminal {
         let output = MockTerminalOutputStream { inner: output_rx };
         (
             Self {
-                config,
+                events: Arc::new(Mutex::new(config.events.chain(stream::pending()).boxed())),
                 output: output_tx,
             },
             output,
@@ -192,9 +191,12 @@ impl TerminalBackend for MockTerminal {
     }
 
     fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
-        let mut events = stream::pending().boxed();
-        mem::swap(&mut events, &mut self.config.events);
-        Ok(events.map(Ok).chain(stream::pending()).boxed())
+        let events = Arc::clone(&self.events);
+        Ok(
+            stream::poll_fn(move |cx| events.lock().unwrap().poll_next_unpin(cx))
+                .map(Ok)
+                .boxed(),
+        )
     }
 }
 
@@ -396,6 +398,21 @@ impl Drop for SynchronizedUpdate<'_, '_> {
             let _ = inner.inner.end_frame();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mock_events_survive_reopening_input() {
+    use futures::FutureExt;
+
+    let input = stream::iter([TerminalEvent::Resize(80, 24)]);
+    let (mut mock, _) = MockTerminal::new(MockTerminalConfig::with_events(input));
+    drop(mock.event_stream().unwrap());
+    let mut events = mock.event_stream().unwrap();
+    assert!(matches!(
+        events.next().now_or_never(),
+        Some(Some(Ok(TerminalEvent::Resize(80, 24))))
+    ));
 }
 
 #[cfg(test)]
