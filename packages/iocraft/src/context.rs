@@ -121,7 +121,11 @@ impl SystemContext {
     /// Resolves once a change has been made since the last time this resolved.
     pub(crate) async fn wait(&self) {
         poll_fn(|cx| {
-            self.inner.waker.lock().unwrap().replace(cx.waker().clone());
+            let waker = cx.waker().clone();
+            // XXX: The replaced waker must be dropped after the lock is released, since dropping
+            // it may queue output.
+            let prev_waker = self.inner.waker.lock().unwrap().replace(waker);
+            drop(prev_waker);
             if self.inner.has_changed.swap(false, Ordering::Acquire) {
                 Poll::Ready(())
             } else {
@@ -251,7 +255,56 @@ impl<'a> ContextStack<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{RefUnwindSafe, UnwindSafe};
+    use crate::element::Output;
+    use core::task::Context as TaskContext;
+    use futures::{task::noop_waker, FutureExt};
+    use std::{
+        panic::{RefUnwindSafe, UnwindSafe},
+        task::Wake,
+    };
+
+    #[test]
+    fn test_waker_can_queue_output_when_dropped() {
+        struct QueueOnDrop(SystemContext);
+
+        #[allow(clippy::manual_noop_waker)]
+        impl Wake for QueueOnDrop {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        impl Drop for QueueOnDrop {
+            fn drop(&mut self) {
+                self.0.queue_output(Passthrough {
+                    stream: Output::Stdout,
+                    content: "dropped".into(),
+                    newline: true,
+                });
+            }
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let system = SystemContext::new();
+            let waker = Waker::from(Arc::new(QueueOnDrop(system.clone())));
+            let mut wait = system.wait().boxed();
+            assert!(wait
+                .poll_unpin(&mut TaskContext::from_waker(&waker))
+                .is_pending());
+            drop(waker);
+            // Replacing the registered waker drops its last reference.
+            assert!(wait
+                .poll_unpin(&mut TaskContext::from_waker(&noop_waker()))
+                .is_ready());
+            sender.send(system.take_output().len()).unwrap();
+        });
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dropping a waker must not deadlock"),
+            1
+        );
+        worker.join().unwrap();
+    }
 
     #[test]
     fn test_system_context_auto_traits() {

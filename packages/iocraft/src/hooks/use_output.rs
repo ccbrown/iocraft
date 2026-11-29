@@ -1,4 +1,4 @@
-use crate::{backend::Passthrough, element::Output, hooks::UseContext, Hooks, SystemContext};
+use crate::{backend::Passthrough, element::Output, Hooks, SystemContext};
 
 mod private {
     pub trait Sealed {}
@@ -45,7 +45,7 @@ pub trait UseOutput: private::Sealed {
 
 impl UseOutput for Hooks<'_, '_> {
     fn use_output(&mut self) -> (StdoutHandle, StderrHandle) {
-        let system = self.use_context::<SystemContext>().clone();
+        let system = self.system_context().clone();
         (
             StdoutHandle {
                 system: system.clone(),
@@ -278,9 +278,10 @@ mod tests {
         }
     }
 
-    fn run_with_recording_backend<F>(fail_prints: bool, make_element: F) -> Vec<String>
+    fn run_with_recording_backend<F, E>(fail_prints: bool, make_element: F) -> Vec<String>
     where
-        F: FnOnce(Arc<Mutex<Trace>>) -> Element<'static, TraceComponent> + Send + 'static,
+        F: FnOnce(Arc<Mutex<Trace>>) -> E + Send + 'static,
+        E: ElementExt + Send,
     {
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -391,6 +392,48 @@ mod tests {
             events,
             ["write", "clear", "print done", "print nested", "write"]
         );
+    }
+
+    #[component]
+    fn MutablyBorrowedSystemContext(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let system = hooks.use_context_mut::<SystemContext>();
+        let (stdout, _) = hooks.use_output();
+        stdout.println("borrowed");
+        system.exit();
+        element!(Text(content: "frame"))
+    }
+
+    #[test]
+    fn test_use_output_while_system_context_is_mutably_borrowed() {
+        let events = run_with_recording_backend(false, |_| element!(MutablyBorrowedSystemContext));
+        assert_eq!(events, ["clear", "print borrowed", "write"]);
+    }
+
+    struct LowLevelComponent;
+
+    impl Component for LowLevelComponent {
+        type Props<'a> = NoProps;
+
+        fn new(_props: &Self::Props<'_>) -> Self {
+            Self
+        }
+
+        fn update(
+            &mut self,
+            _props: &mut Self::Props<'_>,
+            mut hooks: Hooks,
+            _updater: &mut ComponentUpdater,
+        ) {
+            let (stdout, _) = hooks.use_output();
+            stdout.println("low level");
+            hooks.system_context().exit();
+        }
+    }
+
+    #[test]
+    fn test_use_output_in_low_level_component() {
+        let events = run_with_recording_backend(false, |_| element!(LowLevelComponent));
+        assert_eq!(events, ["clear", "print low level", "write"]);
     }
 
     #[test]

@@ -25,8 +25,15 @@ use taffy::{
 
 pub(crate) struct UpdateContext<'a, 'w> {
     terminal: Option<&'a mut Terminal<'w>>,
+    system_context: &'a SystemContext,
     layout_engine: &'a mut LayoutEngine,
     did_clear_terminal_output: bool,
+}
+
+impl<'a> UpdateContext<'a, '_> {
+    pub fn system_context(&self) -> &'a SystemContext {
+        self.system_context
+    }
 }
 
 /// Provides information and operations that low level component implementations may need to
@@ -426,8 +433,12 @@ impl<'a> Tree<'a> {
     fn update(&mut self, max_width: Option<usize>, terminal: Option<&mut Terminal<'_>>) -> bool {
         let mut wrapper_child_node_ids = vec![self.root_component.node_id()];
         let did_clear_terminal_output = {
+            // The context stack mutably borrows the tree's context, so components are given a
+            // separate handle to it as well.
+            let system_context = self.system_context.clone();
             let mut context = UpdateContext {
                 terminal,
+                system_context: &system_context,
                 layout_engine: &mut self.layout_engine,
                 did_clear_terminal_output: false,
             };
