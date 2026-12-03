@@ -18,10 +18,17 @@ use ::crossterm::{
     terminal, ExecutableCommand, QueueableCommand,
 };
 use futures::{
+    future,
     stream::{self, BoxStream},
-    StreamExt,
+    Stream, StreamExt,
 };
-use std::io::{self, stdin, IsTerminal, Write};
+use std::{
+    io::{self, stdin, IsTerminal, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 impl From<ct::MediaKeyCode> for MediaKeyCode {
     fn from(c: ct::MediaKeyCode) -> Self {
@@ -340,6 +347,7 @@ pub(crate) struct CrosstermBackend<'a> {
     fullscreen: bool,
     mouse_capture: bool,
     bracketed_paste: bool,
+    focus_change: Arc<AtomicBool>,
     raw_mode_enabled: bool,
     supports_keyboard_enhancement: bool,
     enabled_keyboard_enhancement: bool,
@@ -521,6 +529,18 @@ impl TerminalBackend for CrosstermBackend<'_> {
                 } else {
                     self.dest.execute(event::DisableBracketedPaste)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_focus_change(&mut self, enabled: bool) -> io::Result<()> {
+        let changed = self.focus_change.swap(enabled, Ordering::Relaxed) != enabled;
+        if changed && self.raw_mode_enabled {
+            if enabled {
+                self.dest.execute(event::EnableFocusChange)?;
+            } else {
+                self.dest.execute(event::DisableFocusChange)?;
             }
         }
         Ok(())
@@ -723,32 +743,50 @@ impl TerminalBackend for CrosstermBackend<'_> {
 
         self.set_raw_mode_enabled(true)?;
 
-        Ok(EventStream::new()
-            .filter_map(|event| async move {
-                match event {
-                    Ok(Event::Key(event)) => Some(Ok(TerminalEvent::Key(KeyEvent {
-                        code: event.code.into(),
-                        modifiers: event.modifiers.into(),
-                        kind: event.kind.into(),
-                    }))),
-                    Ok(Event::Mouse(event)) => {
-                        Some(Ok(TerminalEvent::FullscreenMouse(FullscreenMouseEvent {
-                            modifiers: event.modifiers.into(),
-                            column: event.column,
-                            row: event.row,
-                            kind: event.kind.into(),
-                        })))
-                    }
-                    Ok(Event::Resize(width, height)) => {
-                        Some(Ok(TerminalEvent::Resize(width, height)))
-                    }
-                    Ok(Event::Paste(data)) => Some(Ok(TerminalEvent::BracketedPaste(data))),
-                    // Ignore crossterm events that iocraft does not expose.
-                    Ok(_) => None,
-                    Err(error) => Some(Err(error)),
+        Ok(terminal_events(
+            EventStream::new(),
+            self.focus_change.clone(),
+        ))
+    }
+}
+
+fn terminal_events(
+    events: impl Stream<Item = io::Result<Event>> + Send + 'static,
+    focus_change: Arc<AtomicBool>,
+) -> BoxStream<'static, io::Result<TerminalEvent>> {
+    events
+        .filter_map(move |event| {
+            let event = match event {
+                // Windows reports focus changes even when they weren't enabled.
+                Ok(Event::FocusGained | Event::FocusLost)
+                    if !focus_change.load(Ordering::Relaxed) =>
+                {
+                    None
                 }
-            })
-            .boxed())
+                event => Some(event.map(terminal_event)),
+            };
+            future::ready(event)
+        })
+        .boxed()
+}
+
+fn terminal_event(event: Event) -> TerminalEvent {
+    match event {
+        Event::Key(event) => TerminalEvent::Key(KeyEvent {
+            code: event.code.into(),
+            modifiers: event.modifiers.into(),
+            kind: event.kind.into(),
+        }),
+        Event::Mouse(event) => TerminalEvent::FullscreenMouse(FullscreenMouseEvent {
+            modifiers: event.modifiers.into(),
+            column: event.column,
+            row: event.row,
+            kind: event.kind.into(),
+        }),
+        Event::Resize(width, height) => TerminalEvent::Resize(width, height),
+        Event::Paste(data) => TerminalEvent::BracketedPaste(data),
+        Event::FocusGained => TerminalEvent::FocusGained,
+        Event::FocusLost => TerminalEvent::FocusLost,
     }
 }
 
@@ -780,6 +818,7 @@ impl<'a> CrosstermBackend<'a> {
             fullscreen: false,
             mouse_capture: false,
             bracketed_paste: false,
+            focus_change: Default::default(),
             raw_mode_enabled: false,
             supports_keyboard_enhancement,
             enabled_keyboard_enhancement: false,
@@ -808,9 +847,15 @@ impl<'a> CrosstermBackend<'a> {
                 if self.mouse_capture {
                     self.dest.execute(event::EnableMouseCapture)?;
                 }
+                if self.focus_change.load(Ordering::Relaxed) {
+                    self.dest.execute(event::EnableFocusChange)?;
+                }
                 terminal::enable_raw_mode()?;
             } else {
                 terminal::disable_raw_mode()?;
+                if self.focus_change.load(Ordering::Relaxed) {
+                    self.dest.execute(event::DisableFocusChange)?;
+                }
                 if self.bracketed_paste {
                     self.dest.execute(event::DisableBracketedPaste)?;
                 }
@@ -1196,6 +1241,93 @@ mod tests {
         assert_eq!(term.passthrough_appended_newline, None);
     }
 
+    fn key_press(c: char) -> Event {
+        Event::Key(ct::KeyEvent::new(
+            ct::KeyCode::Char(c),
+            ct::KeyModifiers::NONE,
+        ))
+    }
+
+    async fn collect_terminal_events(focus_change: Arc<AtomicBool>) -> Vec<TerminalEvent> {
+        let events = [
+            Event::FocusGained,
+            key_press('a'),
+            Event::FocusLost,
+            Event::Resize(80, 24),
+        ];
+        terminal_events(stream::iter(events.map(Ok)), focus_change)
+            .map(Result::unwrap)
+            .collect()
+            .await
+    }
+
+    #[apply(test!)]
+    async fn test_focus_events_are_dropped_when_focus_change_is_disabled() {
+        let events = collect_terminal_events(Arc::new(AtomicBool::new(false))).await;
+
+        assert!(matches!(
+            events.as_slice(),
+            [
+                TerminalEvent::Key(KeyEvent {
+                    code: KeyCode::Char('a'),
+                    ..
+                }),
+                TerminalEvent::Resize(80, 24),
+            ]
+        ));
+    }
+
+    #[apply(test!)]
+    async fn test_focus_events_are_delivered_when_focus_change_is_enabled() {
+        let events = collect_terminal_events(Arc::new(AtomicBool::new(true))).await;
+
+        assert!(matches!(
+            events.as_slice(),
+            [
+                TerminalEvent::FocusGained,
+                TerminalEvent::Key(KeyEvent {
+                    code: KeyCode::Char('a'),
+                    ..
+                }),
+                TerminalEvent::FocusLost,
+                TerminalEvent::Resize(80, 24),
+            ]
+        ));
+    }
+
+    #[apply(test!)]
+    async fn test_focus_events_follow_set_focus_change() {
+        let (dest, _) = new_test_writer();
+        let mut term = new_inline_term(dest, 0);
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut events = terminal_events(rx, term.focus_change.clone());
+
+        tx.unbounded_send(Ok(Event::FocusGained)).unwrap();
+        tx.unbounded_send(Ok(key_press('a'))).unwrap();
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(TerminalEvent::Key(_)))
+        ));
+
+        term.set_focus_change(true).unwrap();
+        tx.unbounded_send(Ok(Event::FocusLost)).unwrap();
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(TerminalEvent::FocusLost))
+        ));
+
+        term.set_focus_change(false).unwrap();
+        tx.unbounded_send(Ok(Event::FocusGained)).unwrap();
+        tx.unbounded_send(Ok(key_press('b'))).unwrap();
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(TerminalEvent::Key(KeyEvent {
+                code: KeyCode::Char('b'),
+                ..
+            })))
+        ));
+    }
+
     #[test]
     fn test_set_bracketed_paste_emits_sequence_in_raw_mode() {
         let (dest, dest_buf) = new_test_writer();
@@ -1230,6 +1362,44 @@ mod tests {
         let mut term = new_inline_term(dest, 0);
 
         term.set_bracketed_paste(true).unwrap();
+        let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
+        assert!(written.is_empty(), "must not emit without raw mode");
+    }
+
+    #[test]
+    fn test_set_focus_change_emits_sequence_in_raw_mode() {
+        let (dest, dest_buf) = new_test_writer();
+        let mut term = new_inline_term(dest, 0);
+        term.raw_mode_enabled = true;
+
+        term.set_focus_change(true).unwrap();
+        let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            written, "\x1b[?1004h",
+            "expected EnableFocusChange escape sequence"
+        );
+
+        term.set_focus_change(true).unwrap();
+        let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            written, "\x1b[?1004h",
+            "set_focus_change must be idempotent"
+        );
+
+        term.set_focus_change(false).unwrap();
+        let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            written, "\x1b[?1004h\x1b[?1004l",
+            "expected DisableFocusChange escape sequence"
+        );
+    }
+
+    #[test]
+    fn test_set_focus_change_does_not_emit_without_raw_mode() {
+        let (dest, dest_buf) = new_test_writer();
+        let mut term = new_inline_term(dest, 0);
+
+        term.set_focus_change(true).unwrap();
         let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
         assert!(written.is_empty(), "must not emit without raw mode");
     }
@@ -1428,6 +1598,7 @@ mod tests {
             fullscreen: true,
             mouse_capture: false,
             bracketed_paste: false,
+            focus_change: Default::default(),
             raw_mode_enabled: false,
             supports_keyboard_enhancement: false,
             enabled_keyboard_enhancement: false,
@@ -1456,6 +1627,7 @@ mod tests {
             fullscreen: false,
             mouse_capture: false,
             bracketed_paste: false,
+            focus_change: Default::default(),
             raw_mode_enabled: false,
             supports_keyboard_enhancement: false,
             enabled_keyboard_enhancement: false,
