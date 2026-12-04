@@ -903,30 +903,40 @@ impl<'a> CrosstermBackend<'a> {
         raw_mode.and(screen).and(cursor)
     }
 
-    fn set_raw_mode_enabled(&mut self, raw_mode_enabled: bool) -> io::Result<()> {
-        if raw_mode_enabled {
-            self.sync_keyboard_enhancement(true)?;
-        }
-        if raw_mode_enabled != self.raw_mode_enabled {
-            if raw_mode_enabled {
-                self.queue_bracketed_paste(true)?;
-                self.queue_mouse_capture(true)?;
-                self.queue_focus_change(true)?;
-                self.dest.flush()?;
-                terminal::enable_raw_mode()?;
+    fn set_raw_mode_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        self.configure_input(enabled, |enabled| {
+            if enabled {
+                terminal::enable_raw_mode()
             } else {
-                terminal::disable_raw_mode()?;
-                self.queue_focus_change(false)?;
-                self.queue_bracketed_paste(false)?;
-                self.queue_mouse_capture(false)?;
-                self.dest.flush()?;
+                terminal::disable_raw_mode()
             }
-            self.raw_mode_enabled = raw_mode_enabled;
+        })
+    }
+
+    fn configure_input(
+        &mut self,
+        enabled: bool,
+        set_raw_mode: impl FnOnce(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if enabled {
+            self.sync_input_modes(true)?;
         }
-        if !raw_mode_enabled {
-            self.sync_keyboard_enhancement(false)?;
+        if self.raw_mode_enabled != enabled {
+            set_raw_mode(enabled)?;
         }
+        if !enabled {
+            self.sync_input_modes(false)?;
+        }
+        self.raw_mode_enabled = enabled;
         Ok(())
+    }
+
+    fn sync_input_modes(&mut self, enabled: bool) -> io::Result<()> {
+        self.queue_keyboard_enhancement(enabled)
+            .and(self.queue_bracketed_paste(enabled))
+            .and(self.queue_mouse_capture(enabled))
+            .and(self.queue_focus_change(enabled))
+            .and(self.dest.flush())
     }
 
     fn queue_bracketed_paste(&mut self, enabled: bool) -> io::Result<()> {
@@ -959,7 +969,7 @@ impl<'a> CrosstermBackend<'a> {
         )
     }
 
-    fn sync_keyboard_enhancement(&mut self, enabled: bool) -> io::Result<()> {
+    fn queue_keyboard_enhancement(&mut self, enabled: bool) -> io::Result<()> {
         if self.supports_keyboard_enhancement {
             queue_input_mode(
                 &mut self.dest,
@@ -970,7 +980,6 @@ impl<'a> CrosstermBackend<'a> {
                 ),
                 event::PopKeyboardEnhancementFlags,
             )?;
-            self.dest.flush()?;
         }
         Ok(())
     }
@@ -1544,27 +1553,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn retry_keyboard_enhancement_does_not_push_twice() {
-        let (dest, dest_buf) = new_test_writer();
-        let mut term = new_inline_term(dest, 0);
-        term.supports_keyboard_enhancement = true;
-        term.dest = Box::new(TestWriter {
-            buf: Arc::clone(&dest_buf),
-            failure: Some(WriteFailure::Flush),
-        });
-        assert!(term.sync_keyboard_enhancement(true).is_err());
-        term.sync_keyboard_enhancement(true).unwrap();
-        term.sync_keyboard_enhancement(false).unwrap();
-
+    fn retry_enabling_input_preserves_the_keyboard_enhancement_stack() {
         let mut expected = Vec::new();
         expected
             .queue(event::PushKeyboardEnhancementFlags(
                 event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
             ))
-            .unwrap()
-            .queue(event::PopKeyboardEnhancementFlags)
             .unwrap();
-        assert_eq!(*dest_buf.lock().unwrap(), expected);
+        for failure in [
+            WriteFailure::WriteAfter(expected.len()),
+            WriteFailure::Flush,
+        ] {
+            let (dest, dest_buf) = new_test_writer();
+            let mut term = new_inline_term(
+                TestWriter {
+                    failure: Some(failure),
+                    ..dest
+                },
+                0,
+            );
+            term.supports_keyboard_enhancement = true;
+            term.set_bracketed_paste(true).unwrap();
+            let mut raw_mode_changes = Vec::new();
+            let mut set_raw = |enabled| {
+                raw_mode_changes.push(enabled);
+                Ok(())
+            };
+
+            assert!(term.configure_input(true, &mut set_raw).is_err());
+            term.configure_input(true, &mut set_raw).unwrap();
+            term.configure_input(false, &mut set_raw).unwrap();
+
+            let mut expected = expected.clone();
+            expected
+                .queue(event::EnableBracketedPaste)
+                .unwrap()
+                .queue(event::PopKeyboardEnhancementFlags)
+                .unwrap()
+                .queue(event::DisableBracketedPaste)
+                .unwrap();
+            assert_eq!(*dest_buf.lock().unwrap(), expected);
+            assert_eq!(raw_mode_changes, [true, false]);
+        }
     }
 
     #[test]
