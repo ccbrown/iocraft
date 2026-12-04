@@ -410,18 +410,15 @@ impl Drop for SynchronizedUpdate<'_, '_> {
 struct Suspension<'a, 'b> {
     terminal: Option<&'a mut Terminal<'b>>,
     had_event_stream: bool,
-    previous_size: Option<(u16, u16)>,
 }
 
 impl<'a, 'b> Suspension<'a, 'b> {
     fn begin(terminal: &'a mut Terminal<'b>) -> io::Result<Self> {
-        let previous_size = terminal.size();
         let had_event_stream = terminal.event_stream.take().is_some();
         terminal.inner.suspend()?;
         Ok(Self {
             terminal: Some(terminal),
             had_event_stream,
-            previous_size,
         })
     }
 
@@ -436,11 +433,10 @@ impl<'a, 'b> Suspension<'a, 'b> {
         terminal.inner.resume()?;
         if self.had_event_stream {
             terminal.event_stream = Some(terminal.inner.event_stream()?);
+            // A resize read before the handoff may have been dropped with the old stream, so
+            // subscribers can't be assumed to know the current size.
             terminal.refresh_size();
-            if let Some((width, height)) = terminal
-                .size()
-                .filter(|size| Some(*size) != self.previous_size)
-            {
+            if let Some((width, height)) = terminal.size() {
                 terminal.dispatch_event(TerminalEvent::Resize(width, height));
             }
         }
@@ -613,8 +609,25 @@ mod suspension_tests {
             events.next().now_or_never(),
             Some(Some(TerminalEvent::Resize(60, 14)))
         ));
+    }
+
+    #[test]
+    fn suspension_redelivers_a_resize_dropped_with_the_input_stream() {
+        let size = Arc::new(Mutex::new(Some((100, 24))));
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            reported_size: Arc::clone(&size),
+            size: Some((100, 24)),
+            ..Backend::default()
+        }));
+        let mut events = terminal.events().unwrap();
+        // The render loop refreshes the cached size before the queued resize event is read.
+        *size.lock().unwrap() = Some((60, 14));
+        terminal.refresh_size();
         smol::block_on(terminal.suspend(future::ready(()))).unwrap();
-        assert!(events.next().now_or_never().is_none());
+        assert!(matches!(
+            events.next().now_or_never(),
+            Some(Some(TerminalEvent::Resize(60, 14)))
+        ));
     }
 }
 
