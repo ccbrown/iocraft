@@ -233,6 +233,21 @@ async fn test_async_editor_handoff_redraws_and_resumes_input() {
 }
 
 #[apply(test!)]
+async fn test_retried_restoration_redraws_at_the_new_size() {
+    run_editor_app(&["resume"], |app| async move {
+        assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
+        app.send_key('e');
+        app.editor_started.recv().await.unwrap();
+        *app.size.lock().unwrap() = (80, 18);
+        app.close_editor().await;
+        assert_eq!(app.next_frame().await, (true, "Draft at 80x18\n".into()));
+        app.send_key('q');
+    })
+    .await
+    .unwrap();
+}
+
+#[apply(test!)]
 async fn test_failed_suspension_is_reported_to_the_requester() {
     run_editor_app(&["suspend"], |app| async move {
         assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
