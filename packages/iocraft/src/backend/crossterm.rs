@@ -353,6 +353,9 @@ pub(crate) struct CrosstermBackend<'a> {
     raw_mode_enabled: bool,
     supports_keyboard_enhancement: bool,
     enabled_keyboard_enhancement: bool,
+    active_focus_change: bool,
+    active_mouse_capture: bool,
+    active_bracketed_paste: bool,
     prev_canvas_top_row: u16,
     prev_canvas_height: u16,
     prev_size_on_write: Option<(u16, u16)>,
@@ -535,41 +538,25 @@ impl TerminalBackend for CrosstermBackend<'_> {
     }
 
     fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
-        if self.mouse_capture != enabled {
-            self.mouse_capture = enabled;
-            if self.raw_mode_enabled {
-                if enabled {
-                    self.dest.execute(event::EnableMouseCapture)?;
-                } else {
-                    self.dest.execute(event::DisableMouseCapture)?;
-                }
-            }
+        self.mouse_capture = enabled;
+        if self.raw_mode_enabled {
+            return self.queue_mouse_capture(true).and(self.dest.flush());
         }
         Ok(())
     }
 
     fn set_bracketed_paste(&mut self, enabled: bool) -> io::Result<()> {
-        if self.bracketed_paste != enabled {
-            self.bracketed_paste = enabled;
-            if self.raw_mode_enabled {
-                if enabled {
-                    self.dest.execute(event::EnableBracketedPaste)?;
-                } else {
-                    self.dest.execute(event::DisableBracketedPaste)?;
-                }
-            }
+        self.bracketed_paste = enabled;
+        if self.raw_mode_enabled {
+            return self.queue_bracketed_paste(true).and(self.dest.flush());
         }
         Ok(())
     }
 
     fn set_focus_change(&mut self, enabled: bool) -> io::Result<()> {
-        let changed = self.focus_change.swap(enabled, Ordering::Relaxed) != enabled;
-        if changed && self.raw_mode_enabled {
-            if enabled {
-                self.dest.execute(event::EnableFocusChange)?;
-            } else {
-                self.dest.execute(event::DisableFocusChange)?;
-            }
+        self.focus_change.store(enabled, Ordering::Relaxed);
+        if self.raw_mode_enabled {
+            return self.queue_focus_change(true).and(self.dest.flush());
         }
         Ok(())
     }
@@ -887,6 +874,9 @@ impl<'a> CrosstermBackend<'a> {
             raw_mode_enabled: false,
             supports_keyboard_enhancement,
             enabled_keyboard_enhancement: false,
+            active_focus_change: false,
+            active_mouse_capture: false,
+            active_bracketed_paste: false,
             prev_canvas_top_row: 0,
             prev_canvas_height: 0,
             size: None,
@@ -919,27 +909,17 @@ impl<'a> CrosstermBackend<'a> {
         }
         if raw_mode_enabled != self.raw_mode_enabled {
             if raw_mode_enabled {
-                if self.bracketed_paste {
-                    self.dest.execute(event::EnableBracketedPaste)?;
-                }
-                if self.mouse_capture {
-                    self.dest.execute(event::EnableMouseCapture)?;
-                }
-                if self.focus_change.load(Ordering::Relaxed) {
-                    self.dest.execute(event::EnableFocusChange)?;
-                }
+                self.queue_bracketed_paste(true)?;
+                self.queue_mouse_capture(true)?;
+                self.queue_focus_change(true)?;
+                self.dest.flush()?;
                 terminal::enable_raw_mode()?;
             } else {
                 terminal::disable_raw_mode()?;
-                if self.focus_change.load(Ordering::Relaxed) {
-                    self.dest.execute(event::DisableFocusChange)?;
-                }
-                if self.bracketed_paste {
-                    self.dest.execute(event::DisableBracketedPaste)?;
-                }
-                if self.mouse_capture {
-                    self.dest.execute(event::DisableMouseCapture)?;
-                }
+                self.queue_focus_change(false)?;
+                self.queue_bracketed_paste(false)?;
+                self.queue_mouse_capture(false)?;
+                self.dest.flush()?;
             }
             self.raw_mode_enabled = raw_mode_enabled;
         }
@@ -947,6 +927,36 @@ impl<'a> CrosstermBackend<'a> {
             self.sync_keyboard_enhancement(false)?;
         }
         Ok(())
+    }
+
+    fn queue_bracketed_paste(&mut self, enabled: bool) -> io::Result<()> {
+        queue_input_mode(
+            &mut self.dest,
+            &mut self.active_bracketed_paste,
+            enabled && self.bracketed_paste,
+            event::EnableBracketedPaste,
+            event::DisableBracketedPaste,
+        )
+    }
+
+    fn queue_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        queue_input_mode(
+            &mut self.dest,
+            &mut self.active_mouse_capture,
+            enabled && self.mouse_capture,
+            event::EnableMouseCapture,
+            event::DisableMouseCapture,
+        )
+    }
+
+    fn queue_focus_change(&mut self, enabled: bool) -> io::Result<()> {
+        queue_input_mode(
+            &mut self.dest,
+            &mut self.active_focus_change,
+            enabled && self.focus_change.load(Ordering::Relaxed),
+            event::EnableFocusChange,
+            event::DisableFocusChange,
+        )
     }
 
     fn sync_keyboard_enhancement(&mut self, enabled: bool) -> io::Result<()> {
@@ -1494,10 +1504,12 @@ mod tests {
 
     #[test]
     fn test_set_focus_change_emits_sequence_in_raw_mode() {
-        let (dest, dest_buf) = new_test_writer();
+        let (mut dest, dest_buf) = new_test_writer();
+        dest.failure = Some(WriteFailure::Flush);
         let mut term = new_inline_term(dest, 0);
         term.raw_mode_enabled = true;
 
+        assert!(term.set_focus_change(true).is_err());
         term.set_focus_change(true).unwrap();
         let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
         assert_eq!(
@@ -1859,6 +1871,9 @@ mod tests {
             raw_mode_enabled: false,
             supports_keyboard_enhancement: false,
             enabled_keyboard_enhancement: false,
+            active_focus_change: false,
+            active_mouse_capture: false,
+            active_bracketed_paste: false,
             prev_canvas_top_row,
             prev_canvas_height,
             size: None,
@@ -1890,6 +1905,9 @@ mod tests {
             raw_mode_enabled: false,
             supports_keyboard_enhancement: false,
             enabled_keyboard_enhancement: false,
+            active_focus_change: false,
+            active_mouse_capture: false,
+            active_bracketed_paste: false,
             prev_canvas_top_row: 0,
             prev_canvas_height,
             size: Some(term_size),
