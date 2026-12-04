@@ -87,7 +87,8 @@ impl SystemContext {
     ///
     /// Terminal input, rendering, and component hooks pause until the future completes.
     /// Independent executor tasks can continue running during the handoff. The terminal is
-    /// restored before this method returns the future's output.
+    /// restored before this method returns the future's output. If the terminal can't be
+    /// restored, the output is still returned and the render loop may end with that error.
     ///
     /// While the terminal is suspended, Ctrl-C sends an interrupt signal to this process as well
     /// as to any child process it's running, which terminates the program by default.
@@ -97,8 +98,9 @@ impl SystemContext {
     /// [`resume`](crate::backend::TerminalBackend::resume) to release and reclaim them.
     ///
     /// Returns [`io::ErrorKind::NotConnected`] without a running terminal render loop and
-    /// [`io::ErrorKind::WouldBlock`] if another suspension is pending or active. If the loop
-    /// ends before the terminal can be restored, returns [`io::ErrorKind::BrokenPipe`].
+    /// [`io::ErrorKind::WouldBlock`] if another suspension is pending or active. If the terminal
+    /// can't be released, returns that error without running the future. If the loop ends
+    /// before the future completes, returns [`io::ErrorKind::BrokenPipe`].
     /// Dropping the request before it starts skips the work. Once started, the render loop
     /// drives the work even if the caller stops awaiting its result.
     pub async fn suspend<F, T>(&self, work: F) -> io::Result<T>
@@ -111,7 +113,9 @@ impl SystemContext {
         let result = suspensions.request(work)?;
         drop(suspensions);
         self.notify();
-        result.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
+        result
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()))
     }
 
     pub(crate) fn open_terminal_suspensions(&self) -> Arc<TerminalSuspensions> {
@@ -342,9 +346,8 @@ mod tests {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         assert!(request.poll_unpin(&mut cx).is_pending());
         drop(request);
-        assert!(suspensions.take().unwrap()().is_none());
-        suspensions.finish();
         assert!(suspensions.take().is_none());
+        assert!(!suspensions.has_pending());
     }
 
     #[test]

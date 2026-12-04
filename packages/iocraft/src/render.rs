@@ -599,26 +599,22 @@ impl<'a> Tree<'a> {
                 break;
             }
             if let Some(request) = suspensions.take() {
-                if let Some(work) = request() {
-                    let complete = term.suspend(work).await?;
-                    suspensions.finish();
-                    prev_canvas = None;
-                    complete();
-                    if self.system_context.should_exit() {
-                        break;
-                    }
-                    // Hooks need to see the resize queued during resume before the first frame.
-                    poll_fn(|cx| {
-                        let _ = std::pin::pin!(self.root_component.wait()).poll_unpin(cx);
-                        Poll::Ready(())
-                    })
-                    .await;
-                    if self.system_context.should_exit() {
-                        break;
-                    }
-                    continue;
-                }
+                let complete = request.start(&mut term).await;
                 suspensions.finish();
+                prev_canvas = None;
+                complete();
+                // Hooks need to see the resize queued during resume before the first frame.
+                poll_fn(|cx| {
+                    let _ = std::pin::pin!(self.root_component.wait()).poll_unpin(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                // Retried once hooks have seen the work's output, since restoring may have failed.
+                term.restore()?;
+                if self.system_context.should_exit() {
+                    break;
+                }
+                continue;
             }
             // poll input again to prevent a busy component from starving it
             // XXX: This must use the task's real waker, not `now_or_never`. crossterm's

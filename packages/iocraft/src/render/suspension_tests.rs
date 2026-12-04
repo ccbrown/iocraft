@@ -15,12 +15,34 @@ use std::{
 
 struct EditorTerminal {
     size: Arc<Mutex<(u16, u16)>>,
+    failures: Vec<&'static str>,
+    suspended: bool,
     editing: Arc<AtomicBool>,
     keys: channel::Receiver<TerminalEvent>,
     frames: channel::Sender<(bool, String)>,
 }
 
+impl EditorTerminal {
+    fn call(&mut self, method: &str) -> io::Result<()> {
+        match self.failures.iter().position(|failure| *failure == method) {
+            Some(i) => Err(io::Error::other(self.failures.remove(i))),
+            None => Ok(()),
+        }
+    }
+}
+
 impl TerminalBackend for EditorTerminal {
+    fn suspend(&mut self) -> io::Result<()> {
+        self.suspended = true;
+        self.call("suspend")
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        self.call("resume")?;
+        self.suspended = false;
+        Ok(())
+    }
+
     fn size(&self) -> Option<(u16, u16)> {
         Some(*self.size.lock().unwrap())
     }
@@ -30,6 +52,7 @@ impl TerminalBackend for EditorTerminal {
     }
 
     fn write_canvas(&mut self, prev: Option<&Canvas>, canvas: &Canvas) -> io::Result<()> {
+        assert!(!self.suspended, "rendered before the terminal was resumed");
         self.frames
             .try_send((prev.is_none(), canvas.to_string()))
             .unwrap();
@@ -64,9 +87,9 @@ struct EditOnKeyProps {
     #[iocraft(required)]
     started: channel::Sender<()>,
     #[iocraft(required)]
-    finish: channel::Receiver<()>,
+    finish: channel::Receiver<bool>,
     #[iocraft(required)]
-    edited: channel::Sender<&'static str>,
+    edited: channel::Sender<io::Result<&'static str>>,
 }
 
 #[component]
@@ -84,16 +107,18 @@ fn EditOnKey(mut hooks: Hooks, props: &EditOnKeyProps) -> impl Into<AnyElement<'
             let system = system.clone();
             let props = props.clone();
             async move {
+                let editor_system = system.clone();
                 let draft = system
                     .suspend(async move {
                         props.editing.store(true, Relaxed);
                         props.started.send(()).await.unwrap();
-                        props.finish.recv().await.unwrap();
+                        if props.finish.recv().await.unwrap() {
+                            editor_system.exit();
+                        }
                         props.editing.store(false, Relaxed);
                         "Revised draft"
                     })
-                    .await
-                    .unwrap();
+                    .await;
                 props.edited.send(draft).await.unwrap();
             }
         }
@@ -110,58 +135,159 @@ fn EditOnKey(mut hooks: Hooks, props: &EditOnKeyProps) -> impl Into<AnyElement<'
     element!(Text(content: format!("Draft at {width}x{height}")))
 }
 
-#[apply(test!)]
-async fn test_async_editor_handoff_redraws_and_resumes_input() {
-    let editing = Arc::new(AtomicBool::new(false));
-    let (started, editor_started) = channel::bounded(1);
-    let (finish_editor, finish) = channel::bounded(1);
-    let (edited, editor_result) = channel::bounded(1);
-    let (send_key, keys) = channel::unbounded();
-    let (frames, output) = channel::unbounded();
-    let size = Arc::new(Mutex::new((100, 24)));
-    let backend = EditorTerminal {
-        size: size.clone(),
-        editing: editing.clone(),
-        keys,
-        frames,
-    };
-    let mut app = element!(EditOnKey(editing, started, finish, edited));
-    let send_key = |key| {
-        send_key
+struct Harness {
+    size: Arc<Mutex<(u16, u16)>>,
+    keys: channel::Sender<TerminalEvent>,
+    frames: channel::Receiver<(bool, String)>,
+    editor_started: channel::Receiver<()>,
+    finish_editor: channel::Sender<bool>,
+    editor_result: channel::Receiver<io::Result<&'static str>>,
+}
+
+impl Harness {
+    fn send_key(&self, key: char) {
+        self.keys
             .try_send(TerminalEvent::Key(KeyEvent::new(
                 KeyEventKind::Press,
                 KeyCode::Char(key),
             )))
             .unwrap();
-    };
+    }
 
+    async fn next_frame(&self) -> (bool, String) {
+        self.frames.recv().await.unwrap()
+    }
+
+    async fn close_editor(&self) {
+        self.finish_editor.send(false).await.unwrap();
+    }
+
+    async fn exit_from_editor(&self) {
+        self.finish_editor.send(true).await.unwrap();
+    }
+}
+
+async fn run_editor_app<F>(
+    failures: &[&'static str],
+    drive: impl FnOnce(Harness) -> F,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let editing = Arc::new(AtomicBool::new(false));
+    let (started, editor_started) = channel::bounded(1);
+    let (finish_editor, finish) = channel::bounded(1);
+    let (edited, editor_result) = channel::bounded(1);
+    let (keys, key_input) = channel::unbounded();
+    let (frames, output) = channel::unbounded();
+    let size = Arc::new(Mutex::new((100, 24)));
+    let backend = EditorTerminal {
+        size: size.clone(),
+        failures: failures.to_vec(),
+        suspended: false,
+        editing: editing.clone(),
+        keys: key_input,
+        frames,
+    };
+    let mut app = element!(EditOnKey(editing, started, finish, edited));
+    let harness = Harness {
+        size,
+        keys,
+        frames: output,
+        editor_started,
+        finish_editor,
+        editor_result,
+    };
     future::or(
         async {
-            let drive_editor = async {
-                assert_eq!(
-                    output.recv().await.unwrap(),
-                    (true, "Draft at 100x24\n".into())
-                );
-                send_key('e');
-                editor_started.recv().await.unwrap();
-                *size.lock().unwrap() = (80, 18);
-                send_key('x');
-                future::yield_now().await;
-                finish_editor.send(()).await.unwrap();
-                assert_eq!(
-                    output.recv().await.unwrap(),
-                    (true, "Draft at 80x18\n".into())
-                );
-                assert_eq!(editor_result.recv().await.unwrap(), "Revised draft");
-                send_key('q');
-            };
-            let (result, ()) = join!(app.render_loop().backend(backend), drive_editor);
-            result.unwrap();
+            let (result, ()) = join!(app.render_loop().backend(backend), drive(harness));
+            result
         },
         async {
             Timer::after(Duration::from_secs(5)).await;
             panic!("the editor handoff did not finish");
         },
     )
+    .await
+}
+
+#[apply(test!)]
+async fn test_async_editor_handoff_redraws_and_resumes_input() {
+    run_editor_app(&[], |app| async move {
+        assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
+        app.send_key('e');
+        app.editor_started.recv().await.unwrap();
+        *app.size.lock().unwrap() = (80, 18);
+        app.send_key('x');
+        future::yield_now().await;
+        app.close_editor().await;
+        assert_eq!(app.next_frame().await, (true, "Draft at 80x18\n".into()));
+        assert_eq!(
+            app.editor_result.recv().await.unwrap().unwrap(),
+            "Revised draft"
+        );
+        app.send_key('q');
+    })
+    .await
+    .unwrap();
+}
+
+#[apply(test!)]
+async fn test_failed_suspension_is_reported_to_the_requester() {
+    run_editor_app(&["suspend"], |app| async move {
+        assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
+        app.send_key('e');
+        let error = app.editor_result.recv().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "suspend");
+        assert!(app.editor_started.is_empty());
+        app.send_key('q');
+    })
+    .await
+    .unwrap();
+}
+
+#[apply(test!)]
+async fn test_failed_restoration_still_delivers_the_output() {
+    run_editor_app(&["resume"], |app| async move {
+        assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
+        app.send_key('e');
+        app.editor_started.recv().await.unwrap();
+        app.close_editor().await;
+        assert_eq!(
+            app.editor_result.recv().await.unwrap().unwrap(),
+            "Revised draft"
+        );
+        app.send_key('q');
+    })
+    .await
+    .unwrap();
+
+    let result = run_editor_app(&["resume", "resume"], |app| async move {
+        assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
+        app.send_key('e');
+        app.editor_started.recv().await.unwrap();
+        app.close_editor().await;
+        assert_eq!(
+            app.editor_result.recv().await.unwrap().unwrap(),
+            "Revised draft"
+        );
+    })
     .await;
+    assert_eq!(result.unwrap_err().to_string(), "resume");
+}
+
+#[apply(test!)]
+async fn test_failed_restoration_is_reported_when_exiting() {
+    let result = run_editor_app(&["resume", "resume"], |app| async move {
+        assert_eq!(app.next_frame().await, (true, "Draft at 100x24\n".into()));
+        app.send_key('e');
+        app.editor_started.recv().await.unwrap();
+        app.exit_from_editor().await;
+        assert_eq!(
+            app.editor_result.recv().await.unwrap().unwrap(),
+            "Revised draft"
+        );
+    })
+    .await;
+    assert_eq!(result.unwrap_err().to_string(), "resume");
 }
