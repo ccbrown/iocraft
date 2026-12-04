@@ -89,6 +89,9 @@ impl SystemContext {
     /// Independent executor tasks can continue running during the handoff. The terminal is
     /// restored before this method returns the future's output.
     ///
+    /// While the terminal is suspended, Ctrl-C sends an interrupt signal to this process as well
+    /// as to any child process it's running, which terminates the program by default.
+    ///
     /// Custom terminal backends that manage terminal settings must implement
     /// [`suspend`](crate::backend::TerminalBackend::suspend) and
     /// [`resume`](crate::backend::TerminalBackend::resume) to release and reclaim them.
