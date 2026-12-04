@@ -365,6 +365,16 @@ pub(crate) struct CrosstermBackend<'a> {
     /// interleaves the same way plain `print!`/`println!` calls would.
     passthrough_appended_newline: Option<u16>,
     discard_input_before_reopen: bool,
+    resume_step: ResumeStep,
+}
+
+#[derive(Default)]
+enum ResumeStep {
+    HideCursor,
+    PrepareScreen,
+    Flush,
+    #[default]
+    Done,
 }
 
 impl CrosstermBackend<'_> {
@@ -565,6 +575,7 @@ impl TerminalBackend for CrosstermBackend<'_> {
     }
 
     fn suspend(&mut self) -> io::Result<()> {
+        self.resume_step = ResumeStep::HideCursor;
         self.discard_input_before_reopen |= self.raw_mode_enabled;
         // The canvas is drawn again on resume, so leaving it would duplicate it in the scrollback.
         let cleared = if self.fullscreen {
@@ -580,13 +591,23 @@ impl TerminalBackend for CrosstermBackend<'_> {
     }
 
     fn resume(&mut self) -> io::Result<()> {
-        self.dest.queue(cursor::Hide)?;
-        if self.fullscreen {
-            self.dest.queue(terminal::EnterAlternateScreen)?;
-        } else {
-            self.dest.write_all(b"\r\n")?;
+        if matches!(self.resume_step, ResumeStep::HideCursor) {
+            self.dest.queue(cursor::Hide)?;
+            self.resume_step = ResumeStep::PrepareScreen;
         }
-        self.dest.flush()
+        if matches!(self.resume_step, ResumeStep::PrepareScreen) {
+            if self.fullscreen {
+                self.dest.queue(terminal::EnterAlternateScreen)?;
+            } else {
+                self.dest.write_all(b"\r\n")?;
+            }
+            self.resume_step = ResumeStep::Flush;
+        }
+        if matches!(self.resume_step, ResumeStep::Flush) {
+            self.dest.flush()?;
+            self.resume_step = ResumeStep::Done;
+        }
+        Ok(())
     }
 
     fn clear_canvas(&mut self) -> io::Result<()> {
@@ -872,6 +893,7 @@ impl<'a> CrosstermBackend<'a> {
             prev_size_on_write: None,
             passthrough_appended_newline: None,
             discard_input_before_reopen: false,
+            resume_step: ResumeStep::default(),
         };
         term.dest.queue(cursor::Hide)?;
         Ok(term)
@@ -1199,15 +1221,34 @@ mod tests {
     #[derive(Clone, Default)]
     struct TestWriter {
         buf: Arc<Mutex<Vec<u8>>>,
+        failure: Option<WriteFailure>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum WriteFailure {
+        WriteAfter(usize),
+        Flush,
     }
 
     impl Write for TestWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+            if let Some(WriteFailure::WriteAfter(remaining)) = &mut self.failure {
+                if *remaining == 0 {
+                    self.failure = None;
+                    return Err(io::Error::other("write failed"));
+                }
+                buf = &buf[..buf.len().min(*remaining)];
+                *remaining -= buf.len();
+            }
             self.buf.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            if matches!(self.failure, Some(WriteFailure::Flush)) {
+                self.failure = None;
+                return Err(io::Error::other("flush failed"));
+            }
             Ok(())
         }
     }
@@ -1531,6 +1572,39 @@ mod tests {
         assert_eq!(term.passthrough_appended_newline, None);
     }
 
+    #[test]
+    fn retry_resume_preserves_successful_screen_operations() {
+        let mut hide_cursor = Vec::new();
+        hide_cursor.queue(cursor::Hide).unwrap();
+        for fullscreen in [false, true] {
+            let mut expected = hide_cursor.clone();
+            if fullscreen {
+                expected.queue(terminal::EnterAlternateScreen).unwrap();
+            } else {
+                expected.extend_from_slice(b"\r\n");
+            }
+            for failure in [
+                WriteFailure::WriteAfter(hide_cursor.len()),
+                WriteFailure::Flush,
+            ] {
+                let (dest, dest_buf) = new_test_writer();
+                let mut term = new_inline_term(dest.clone(), 0);
+                term.fullscreen = fullscreen;
+                term.suspend().unwrap();
+                dest_buf.lock().unwrap().clear();
+                term.dest = Box::new(TestWriter {
+                    failure: Some(failure),
+                    ..dest
+                });
+
+                assert!(term.resume().is_err());
+                term.resume().unwrap();
+
+                assert_eq!(*dest_buf.lock().unwrap(), expected);
+            }
+        }
+    }
+
     fn render_canvas_to_vt(canvas: &Canvas, cols: usize, rows: usize) -> avt::Vt {
         render_canvases_to_vt(&[canvas], cols, rows)
     }
@@ -1735,6 +1809,7 @@ mod tests {
             prev_size_on_write: None,
             passthrough_appended_newline: None,
             discard_input_before_reopen: false,
+            resume_step: ResumeStep::default(),
         }
     }
 
@@ -1765,6 +1840,7 @@ mod tests {
             prev_size_on_write: None,
             passthrough_appended_newline: None,
             discard_input_before_reopen: false,
+            resume_step: ResumeStep::default(),
         }
     }
 
