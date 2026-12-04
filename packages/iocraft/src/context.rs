@@ -110,12 +110,10 @@ impl SystemContext {
     {
         let suspensions = self.inner.suspensions.lock().unwrap().upgrade();
         let suspensions = suspensions.ok_or(io::ErrorKind::NotConnected)?;
-        let result = suspensions.request(work)?;
+        let request = suspensions.request(work)?;
         drop(suspensions);
         self.notify();
-        result
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()))
+        request.wait().await
     }
 
     pub(crate) fn open_terminal_suspensions(&self) -> Arc<TerminalSuspensions> {
@@ -306,7 +304,10 @@ impl<'a> ContextStack<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::Output;
+    use crate::{
+        element::Output,
+        terminal::{MockTerminalConfig, Terminal},
+    };
     use core::task::Context as TaskContext;
     use futures::{
         task::{noop_waker, noop_waker_ref},
@@ -342,12 +343,35 @@ mod tests {
     fn test_dropped_pending_suspension_is_skipped() {
         let system = SystemContext::new();
         let suspensions = system.open_terminal_suspensions();
-        let mut request = Box::pin(system.suspend(async { String::from("canceled draft") }));
+        let draft = Arc::new(String::from("canceled draft"));
+        let captured_draft = Arc::clone(&draft);
+        let mut request = Box::pin(system.suspend(async move { captured_draft }));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         assert!(request.poll_unpin(&mut cx).is_pending());
+        assert_eq!(Arc::strong_count(&draft), 2);
         drop(request);
-        assert!(suspensions.take().is_none());
+        assert_eq!(Arc::strong_count(&draft), 1);
         assert!(!suspensions.has_pending());
+        assert!(suspensions.take().is_none());
+    }
+
+    #[test]
+    fn test_canceled_pending_suspension_does_not_block_a_retry() {
+        let system = SystemContext::new();
+        let suspensions = system.open_terminal_suspensions();
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        let mut canceled = Box::pin(system.suspend(async { "first draft" }));
+        assert!(canceled.poll_unpin(&mut cx).is_pending());
+        drop(canceled);
+
+        let mut retry = Box::pin(system.suspend(async { "second draft" }));
+        assert!(retry.poll_unpin(&mut cx).is_pending());
+        assert!(suspensions.has_pending());
+        let (mut terminal, _) = Terminal::mock(MockTerminalConfig::default());
+        let complete = smol::block_on(suspensions.take().unwrap().start(&mut terminal));
+        suspensions.finish();
+        complete();
+        assert_eq!(smol::block_on(retry).unwrap(), "second draft");
     }
 
     #[test]

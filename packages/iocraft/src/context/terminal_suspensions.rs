@@ -1,6 +1,10 @@
 use crate::terminal::Terminal;
 use futures::{channel::oneshot, future::BoxFuture, FutureExt};
-use std::{future::Future, io, mem, sync::Mutex};
+use std::{
+    future::Future,
+    io, mem,
+    sync::{Arc, Mutex, Weak},
+};
 
 pub(crate) type SuspensionCompletion = Box<dyn FnOnce() + Send>;
 
@@ -51,30 +55,79 @@ enum Slot {
     Active,
 }
 
+impl Slot {
+    fn is_idle(&self) -> bool {
+        match self {
+            Slot::Idle => true,
+            Slot::Pending(request) => request.is_canceled(),
+            Slot::Active => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TerminalSuspensions(Mutex<Slot>);
 
+pub(crate) struct PendingSuspension<T> {
+    receiver: oneshot::Receiver<io::Result<T>>,
+    suspensions: Weak<TerminalSuspensions>,
+}
+
+impl<T> PendingSuspension<T> {
+    pub async fn wait(mut self) -> io::Result<T> {
+        (&mut self.receiver)
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()))
+    }
+}
+
+impl<T> Drop for PendingSuspension<T> {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Some(suspensions) = self.suspensions.upgrade() {
+            suspensions.clear_canceled();
+        }
+    }
+}
+
 impl TerminalSuspensions {
-    pub fn request<F, T>(&self, work: F) -> io::Result<oneshot::Receiver<io::Result<T>>>
+    pub fn request<F, T>(self: &Arc<Self>, work: F) -> io::Result<PendingSuspension<T>>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
         let (sender, receiver) = oneshot::channel();
         let mut slot = self.0.lock().unwrap();
-        if !matches!(*slot, Slot::Idle) {
+        if !slot.is_idle() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        *slot = Slot::Pending(Box::new(Request { work, sender }));
-        Ok(receiver)
+        let previous = mem::replace(
+            &mut *slot,
+            Slot::Pending(Box::new(Request { work, sender })),
+        );
+        drop(slot);
+        drop(previous);
+        Ok(PendingSuspension {
+            receiver,
+            suspensions: Arc::downgrade(self),
+        })
+    }
+
+    fn clear_canceled(&self) {
+        let mut slot = self.0.lock().unwrap();
+        if matches!(&*slot, Slot::Pending(request) if request.is_canceled()) {
+            let canceled = mem::take(&mut *slot);
+            drop(slot);
+            drop(canceled);
+        }
     }
 
     pub fn has_pending(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), Slot::Pending(_))
+        matches!(&*self.0.lock().unwrap(), Slot::Pending(request) if !request.is_canceled())
     }
 
-    /// Takes the pending request, if it hasn't been canceled, and marks the terminal as suspended
-    /// until [`finish`](Self::finish) is called.
+    // Takes the pending request, if it hasn't been canceled, and marks the terminal as suspended
+    // until `finish` is called.
     pub fn take(&self) -> Option<Box<dyn SuspensionRequest>> {
         let mut slot = self.0.lock().unwrap();
         match mem::take(&mut *slot) {
@@ -82,7 +135,11 @@ impl TerminalSuspensions {
                 *slot = Slot::Active;
                 Some(request)
             }
-            Slot::Pending(_) => None,
+            Slot::Pending(request) => {
+                drop(slot);
+                drop(request);
+                None
+            }
             previous => {
                 *slot = previous;
                 None
