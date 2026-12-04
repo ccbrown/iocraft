@@ -12,6 +12,7 @@ To run any of the examples, use `cargo run --example NAME`. For example, to run 
 |[calculator.rs](./calculator.rs)<br />Uses clickable buttons to provide a calculator app with light/dark mode themes.|![preview](./images/calculator.png)|
 |[context.rs](./context.rs)<br />Demonstrates using a custom context via `ContextProvider` and `use_context`.|![preview](./images/context.png)|
 |[counter.rs](./counter.rs)<br />Renders a dynamic component which spawns a future to increment a counter every 100ms.|![preview](./images/counter.png)|
+|[external_editor.rs](./external_editor.rs)<br />Temporarily hands the terminal to the editor configured in `$EDITOR`. Run with `cargo run --example external_editor -- FILE`.|![External editor example running in a terminal](./images/external_editor.png)|
 |[form.rs](./form.rs)<br />Displays a form prompting the user for input into multiple text fields. Uses mutable reference props to surface the user's input to the caller once the form is submitted.|![preview](./images/form.png)|
 |[fullscreen.rs](./fullscreen.rs)<br />Takes over the full terminal, rendering to an alternate buffer and preventing the user from scrolling.|![preview](./images/fullscreen.png)|
 |[hello_world.rs](./hello_world.rs)<br />Hello, world!|![preview](./images/hello-world.png)|

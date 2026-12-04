@@ -15,7 +15,7 @@ use ::crossterm::event as ct;
 use ::crossterm::{
     cursor,
     event::{self, Event, EventStream},
-    terminal, ExecutableCommand, QueueableCommand,
+    terminal, Command, ExecutableCommand, QueueableCommand,
 };
 use futures::{
     future,
@@ -24,10 +24,12 @@ use futures::{
 };
 use std::{
     io::{self, stdin, IsTerminal, Write},
+    mem,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 impl From<ct::MediaKeyCode> for MediaKeyCode {
@@ -351,6 +353,9 @@ pub(crate) struct CrosstermBackend<'a> {
     raw_mode_enabled: bool,
     supports_keyboard_enhancement: bool,
     enabled_keyboard_enhancement: bool,
+    active_focus_change: bool,
+    active_mouse_capture: bool,
+    active_bracketed_paste: bool,
     prev_canvas_top_row: u16,
     prev_canvas_height: u16,
     prev_size_on_write: Option<(u16, u16)>,
@@ -362,6 +367,17 @@ pub(crate) struct CrosstermBackend<'a> {
     /// there is only one physical cursor, so output from different hooks
     /// interleaves the same way plain `print!`/`println!` calls would.
     passthrough_appended_newline: Option<u16>,
+    discard_input_before_reopen: bool,
+    resume_step: ResumeStep,
+}
+
+#[derive(Default)]
+enum ResumeStep {
+    HideCursor,
+    PrepareScreen,
+    Flush,
+    #[default]
+    Done,
 }
 
 impl CrosstermBackend<'_> {
@@ -449,6 +465,21 @@ impl CrosstermBackend<'_> {
     }
 }
 
+// crossterm reads input ahead into a process-wide queue, and the reader thread of an `EventStream`
+// dropped for a handoff can read a little more before it stops. A new `EventStream` would replay
+// those events, so they're discarded on resume. Raw mode is still off then, so input typed since
+// the handoff is only readable once a line is complete.
+fn discard_buffered_input() {
+    // Dropping the event stream wakes its reader thread, which may still be releasing the lock.
+    let mut timeout = Duration::from_millis(5);
+    while event::poll(timeout).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+        timeout = Duration::ZERO;
+    }
+}
+
 /// Writes passthrough content, translating embedded `\n` to `\r\n` when the
 /// terminal is in raw mode, where a bare `\n` doesn't return the cursor to
 /// column 0 and multi-line content would stair-step.
@@ -507,41 +538,61 @@ impl TerminalBackend for CrosstermBackend<'_> {
     }
 
     fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
-        if self.mouse_capture != enabled {
-            self.mouse_capture = enabled;
-            if self.raw_mode_enabled {
-                if enabled {
-                    self.dest.execute(event::EnableMouseCapture)?;
-                } else {
-                    self.dest.execute(event::DisableMouseCapture)?;
-                }
-            }
+        self.mouse_capture = enabled;
+        if self.raw_mode_enabled {
+            return self.queue_mouse_capture(true).and(self.dest.flush());
         }
         Ok(())
     }
 
     fn set_bracketed_paste(&mut self, enabled: bool) -> io::Result<()> {
-        if self.bracketed_paste != enabled {
-            self.bracketed_paste = enabled;
-            if self.raw_mode_enabled {
-                if enabled {
-                    self.dest.execute(event::EnableBracketedPaste)?;
-                } else {
-                    self.dest.execute(event::DisableBracketedPaste)?;
-                }
-            }
+        self.bracketed_paste = enabled;
+        if self.raw_mode_enabled {
+            return self.queue_bracketed_paste(true).and(self.dest.flush());
         }
         Ok(())
     }
 
     fn set_focus_change(&mut self, enabled: bool) -> io::Result<()> {
-        let changed = self.focus_change.swap(enabled, Ordering::Relaxed) != enabled;
-        if changed && self.raw_mode_enabled {
-            if enabled {
-                self.dest.execute(event::EnableFocusChange)?;
+        self.focus_change.store(enabled, Ordering::Relaxed);
+        if self.raw_mode_enabled {
+            return self.queue_focus_change(true).and(self.dest.flush());
+        }
+        Ok(())
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        self.resume_step = ResumeStep::HideCursor;
+        self.discard_input_before_reopen |= self.raw_mode_enabled;
+        // The canvas is drawn again on resume, so leaving it would duplicate it in the scrollback.
+        let cleared = if self.fullscreen {
+            Ok(())
+        } else {
+            self.clear_canvas()
+        };
+        // Whatever runs while suspended moves the cursor, so the previous canvas can no longer be
+        // located or cleared.
+        self.prev_canvas_height = 0;
+        self.passthrough_appended_newline = None;
+        cleared.and(self.restore_terminal())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        if matches!(self.resume_step, ResumeStep::HideCursor) {
+            self.dest.queue(cursor::Hide)?;
+            self.resume_step = ResumeStep::PrepareScreen;
+        }
+        if matches!(self.resume_step, ResumeStep::PrepareScreen) {
+            if self.fullscreen {
+                self.dest.queue(terminal::EnterAlternateScreen)?;
             } else {
-                self.dest.execute(event::DisableFocusChange)?;
+                self.dest.write_all(b"\r\n")?;
             }
+            self.resume_step = ResumeStep::Flush;
+        }
+        if matches!(self.resume_step, ResumeStep::Flush) {
+            self.dest.flush()?;
+            self.resume_step = ResumeStep::Done;
         }
         Ok(())
     }
@@ -741,12 +792,13 @@ impl TerminalBackend for CrosstermBackend<'_> {
             return Ok(stream::pending().boxed());
         }
 
+        let events = EventStream::new();
+        if mem::take(&mut self.discard_input_before_reopen) {
+            discard_buffered_input();
+        }
         self.set_raw_mode_enabled(true)?;
 
-        Ok(terminal_events(
-            EventStream::new(),
-            self.focus_change.clone(),
-        ))
+        Ok(terminal_events(events, self.focus_change.clone()))
     }
 }
 
@@ -822,65 +874,138 @@ impl<'a> CrosstermBackend<'a> {
             raw_mode_enabled: false,
             supports_keyboard_enhancement,
             enabled_keyboard_enhancement: false,
+            active_focus_change: false,
+            active_mouse_capture: false,
+            active_bracketed_paste: false,
             prev_canvas_top_row: 0,
             prev_canvas_height: 0,
             size: None,
             prev_size_on_write: None,
             passthrough_appended_newline: None,
+            discard_input_before_reopen: false,
+            resume_step: ResumeStep::default(),
         };
         term.dest.queue(cursor::Hide)?;
         Ok(term)
     }
 
-    fn set_raw_mode_enabled(&mut self, raw_mode_enabled: bool) -> io::Result<()> {
-        if raw_mode_enabled != self.raw_mode_enabled {
-            if raw_mode_enabled {
-                if self.supports_keyboard_enhancement {
-                    self.dest.execute(event::PushKeyboardEnhancementFlags(
-                        event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
-                    ))?;
-                    self.enabled_keyboard_enhancement = true;
-                }
-                if self.bracketed_paste {
-                    self.dest.execute(event::EnableBracketedPaste)?;
-                }
-                if self.mouse_capture {
-                    self.dest.execute(event::EnableMouseCapture)?;
-                }
-                if self.focus_change.load(Ordering::Relaxed) {
-                    self.dest.execute(event::EnableFocusChange)?;
-                }
-                terminal::enable_raw_mode()?;
+    // Attempts every step even if an earlier one fails, returning the first error.
+    fn restore_terminal(&mut self) -> io::Result<()> {
+        let raw_mode = self.set_raw_mode_enabled(false);
+        let screen = if self.fullscreen {
+            self.dest.queue(terminal::LeaveAlternateScreen).map(|_| ())
+        } else if self.prev_canvas_height > 0 {
+            self.dest.write_all(b"\r\n")
+        } else {
+            Ok(())
+        };
+        let cursor = self.dest.execute(cursor::Show).map(|_| ());
+        raw_mode.and(screen).and(cursor)
+    }
+
+    fn set_raw_mode_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        self.configure_input(enabled, |enabled| {
+            if enabled {
+                terminal::enable_raw_mode()
             } else {
-                terminal::disable_raw_mode()?;
-                if self.focus_change.load(Ordering::Relaxed) {
-                    self.dest.execute(event::DisableFocusChange)?;
-                }
-                if self.bracketed_paste {
-                    self.dest.execute(event::DisableBracketedPaste)?;
-                }
-                if self.mouse_capture {
-                    self.dest.execute(event::DisableMouseCapture)?;
-                }
-                if self.enabled_keyboard_enhancement {
-                    self.dest.execute(event::PopKeyboardEnhancementFlags)?;
-                }
+                terminal::disable_raw_mode()
             }
-            self.raw_mode_enabled = raw_mode_enabled;
+        })
+    }
+
+    fn configure_input(
+        &mut self,
+        enabled: bool,
+        set_raw_mode: impl FnOnce(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let raw_mode = if self.raw_mode_enabled == enabled {
+            Ok(())
+        } else {
+            set_raw_mode(enabled).map(|()| self.raw_mode_enabled = enabled)
+        };
+        if enabled {
+            raw_mode?;
+            self.sync_input_modes(true)
+        } else {
+            raw_mode.and(self.sync_input_modes(false))
+        }
+    }
+
+    fn sync_input_modes(&mut self, enabled: bool) -> io::Result<()> {
+        self.queue_keyboard_enhancement(enabled)
+            .and(self.queue_bracketed_paste(enabled))
+            .and(self.queue_mouse_capture(enabled))
+            .and(self.queue_focus_change(enabled))
+            .and(self.dest.flush())
+    }
+
+    fn queue_bracketed_paste(&mut self, enabled: bool) -> io::Result<()> {
+        queue_input_mode(
+            &mut self.dest,
+            &mut self.active_bracketed_paste,
+            enabled && self.bracketed_paste,
+            event::EnableBracketedPaste,
+            event::DisableBracketedPaste,
+        )
+    }
+
+    fn queue_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        queue_input_mode(
+            &mut self.dest,
+            &mut self.active_mouse_capture,
+            enabled && self.mouse_capture,
+            event::EnableMouseCapture,
+            event::DisableMouseCapture,
+        )
+    }
+
+    fn queue_focus_change(&mut self, enabled: bool) -> io::Result<()> {
+        queue_input_mode(
+            &mut self.dest,
+            &mut self.active_focus_change,
+            enabled && self.focus_change.load(Ordering::Relaxed),
+            event::EnableFocusChange,
+            event::DisableFocusChange,
+        )
+    }
+
+    fn queue_keyboard_enhancement(&mut self, enabled: bool) -> io::Result<()> {
+        if self.supports_keyboard_enhancement {
+            queue_input_mode(
+                &mut self.dest,
+                &mut self.enabled_keyboard_enhancement,
+                enabled,
+                event::PushKeyboardEnhancementFlags(
+                    event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+                ),
+                event::PopKeyboardEnhancementFlags,
+            )?;
         }
         Ok(())
     }
 }
 
+fn queue_input_mode(
+    dest: &mut impl Write,
+    active: &mut bool,
+    enabled: bool,
+    enable: impl Command,
+    disable: impl Command,
+) -> io::Result<()> {
+    if *active != enabled {
+        if enabled {
+            dest.queue(enable)?;
+        } else {
+            dest.queue(disable)?;
+        }
+        *active = enabled;
+    }
+    Ok(())
+}
+
 impl Drop for CrosstermBackend<'_> {
     fn drop(&mut self) {
-        let _ = self.set_raw_mode_enabled(false);
-        if self.fullscreen {
-            let _ = self.dest.queue(terminal::LeaveAlternateScreen);
-        } else if self.prev_canvas_height > 0 {
-            let _ = self.dest.write_all(b"\r\n");
-        }
-        let _ = self.dest.execute(cursor::Show);
+        let _ = self.restore_terminal();
     }
 }
 
@@ -1146,15 +1271,34 @@ mod tests {
     #[derive(Clone, Default)]
     struct TestWriter {
         buf: Arc<Mutex<Vec<u8>>>,
+        failure: Option<WriteFailure>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum WriteFailure {
+        WriteAfter(usize),
+        Flush,
     }
 
     impl Write for TestWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+            if let Some(WriteFailure::WriteAfter(remaining)) = &mut self.failure {
+                if *remaining == 0 {
+                    self.failure = None;
+                    return Err(io::Error::other("write failed"));
+                }
+                buf = &buf[..buf.len().min(*remaining)];
+                *remaining -= buf.len();
+            }
             self.buf.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            if matches!(self.failure, Some(WriteFailure::Flush)) {
+                self.failure = None;
+                return Err(io::Error::other("flush failed"));
+            }
             Ok(())
         }
     }
@@ -1180,18 +1324,19 @@ mod tests {
         terminal.write_canvas(None, &canvas).unwrap();
     }
 
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_print_above_write_error_best_effort() {
-        struct FailingWriter;
-        impl Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let (dest, dest_buf) = new_test_writer();
         let mut term = new_inline_term(dest, 0);
         term.alt = Box::new(FailingWriter);
@@ -1368,10 +1513,12 @@ mod tests {
 
     #[test]
     fn test_set_focus_change_emits_sequence_in_raw_mode() {
-        let (dest, dest_buf) = new_test_writer();
+        let (mut dest, dest_buf) = new_test_writer();
+        dest.failure = Some(WriteFailure::Flush);
         let mut term = new_inline_term(dest, 0);
         term.raw_mode_enabled = true;
 
+        assert!(term.set_focus_change(true).is_err());
         term.set_focus_change(true).unwrap();
         let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
         assert_eq!(
@@ -1402,6 +1549,190 @@ mod tests {
         term.set_focus_change(true).unwrap();
         let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
         assert!(written.is_empty(), "must not emit without raw mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_enabling_input_preserves_the_keyboard_enhancement_stack() {
+        let mut expected = Vec::new();
+        expected
+            .queue(event::PushKeyboardEnhancementFlags(
+                event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+            ))
+            .unwrap();
+        for failure in [
+            WriteFailure::WriteAfter(expected.len()),
+            WriteFailure::Flush,
+        ] {
+            let (dest, dest_buf) = new_test_writer();
+            let mut term = new_inline_term(
+                TestWriter {
+                    failure: Some(failure),
+                    ..dest
+                },
+                0,
+            );
+            term.supports_keyboard_enhancement = true;
+            term.set_bracketed_paste(true).unwrap();
+            let mut raw_mode_changes = Vec::new();
+            let mut set_raw = |enabled| {
+                raw_mode_changes.push(enabled);
+                Ok(())
+            };
+
+            assert!(term.configure_input(true, &mut set_raw).is_err());
+            term.configure_input(true, &mut set_raw).unwrap();
+            term.configure_input(false, &mut set_raw).unwrap();
+
+            let mut expected = expected.clone();
+            expected
+                .queue(event::EnableBracketedPaste)
+                .unwrap()
+                .queue(event::PopKeyboardEnhancementFlags)
+                .unwrap()
+                .queue(event::DisableBracketedPaste)
+                .unwrap();
+            assert_eq!(*dest_buf.lock().unwrap(), expected);
+            assert_eq!(raw_mode_changes, [true, false]);
+        }
+    }
+
+    #[test]
+    fn rollback_after_failed_input_cleanup_reenables_raw_mode() {
+        let (dest, dest_buf) = new_test_writer();
+        let mut term = new_inline_term(dest.clone(), 0);
+        term.set_bracketed_paste(true).unwrap();
+        term.set_focus_change(true).unwrap();
+        let mut raw_mode_changes = Vec::new();
+        let mut set_raw = |enabled| {
+            raw_mode_changes.push(enabled);
+            Ok(())
+        };
+        term.configure_input(true, &mut set_raw).unwrap();
+        dest_buf.lock().unwrap().clear();
+        term.dest = Box::new(TestWriter {
+            failure: Some(WriteFailure::WriteAfter(0)),
+            ..dest
+        });
+
+        assert!(term.configure_input(false, &mut set_raw).is_err());
+        term.configure_input(true, &mut set_raw).unwrap();
+
+        let mut expected = Vec::new();
+        expected
+            .queue(event::DisableFocusChange)
+            .unwrap()
+            .queue(event::EnableFocusChange)
+            .unwrap();
+        assert_eq!(*dest_buf.lock().unwrap(), expected);
+        term.configure_input(false, set_raw).unwrap();
+        assert_eq!(raw_mode_changes, [true, false, true, false]);
+    }
+
+    #[test]
+    fn test_suspend_and_resume_fullscreen() {
+        let (dest, dest_buf) = new_test_writer();
+        let mut term = new_fullscreen_term(dest, 0, 5);
+
+        term.suspend().unwrap();
+        let mut expected = Vec::new();
+        expected
+            .queue(terminal::LeaveAlternateScreen)
+            .unwrap()
+            .queue(cursor::Show)
+            .unwrap();
+        assert_eq!(*dest_buf.lock().unwrap(), expected);
+        assert_eq!(term.prev_canvas_height, 0);
+
+        term.resume().unwrap();
+        expected
+            .queue(cursor::Hide)
+            .unwrap()
+            .queue(terminal::EnterAlternateScreen)
+            .unwrap();
+        assert_eq!(*dest_buf.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn test_suspend_and_resume_inline() {
+        let cases = [
+            ("", ["", "Edited draft", "Status", ""]),
+            (
+                "Editor output\r\n",
+                ["Editor output", "", "Edited draft", "Status"],
+            ),
+            (
+                "Editor output",
+                ["Editor output", "Edited draft", "Status", ""],
+            ),
+        ];
+        for (child_output, expected_lines) in cases {
+            let (dest, dest_buf) = new_test_writer();
+            let mut term = new_inline_term_with_size(dest, 0, (40, 5));
+            let draft = element!(Text(content: "Draft\nStatus")).render(None);
+            term.write_canvas(None, &draft).unwrap();
+
+            term.suspend().unwrap();
+            term.dest.write_all(child_output.as_bytes()).unwrap();
+            term.resume().unwrap();
+            let resumed_len = dest_buf.lock().unwrap().len();
+            term.clear_canvas().unwrap();
+            assert_eq!(dest_buf.lock().unwrap().len(), resumed_len);
+
+            let edited = element!(Text(content: "Edited draft\nStatus")).render(None);
+            term.write_canvas(None, &edited).unwrap();
+
+            let mut vt = avt::Vt::new(40, 5);
+            vt.feed_str(std::str::from_utf8(&dest_buf.lock().unwrap()).unwrap());
+            let lines: Vec<_> = (0..4)
+                .map(|y| vt.line(y).text().trim_end().to_string())
+                .collect();
+            assert_eq!(lines, expected_lines, "{child_output:?}");
+        }
+    }
+
+    #[test]
+    fn test_failed_suspend_forgets_the_previous_canvas() {
+        let (dest, _) = new_test_writer();
+        let mut term = new_inline_term(dest, 3);
+        term.dest = Box::new(FailingWriter);
+        term.passthrough_appended_newline = Some(4);
+        assert!(term.suspend().is_err());
+        assert_eq!(term.prev_canvas_height, 0);
+        assert_eq!(term.passthrough_appended_newline, None);
+    }
+
+    #[test]
+    fn retry_resume_preserves_successful_screen_operations() {
+        let mut hide_cursor = Vec::new();
+        hide_cursor.queue(cursor::Hide).unwrap();
+        for fullscreen in [false, true] {
+            let mut expected = hide_cursor.clone();
+            if fullscreen {
+                expected.queue(terminal::EnterAlternateScreen).unwrap();
+            } else {
+                expected.extend_from_slice(b"\r\n");
+            }
+            for failure in [
+                WriteFailure::WriteAfter(hide_cursor.len()),
+                WriteFailure::Flush,
+            ] {
+                let (dest, dest_buf) = new_test_writer();
+                let mut term = new_inline_term(dest.clone(), 0);
+                term.fullscreen = fullscreen;
+                term.suspend().unwrap();
+                dest_buf.lock().unwrap().clear();
+                term.dest = Box::new(TestWriter {
+                    failure: Some(failure),
+                    ..dest
+                });
+
+                assert!(term.resume().is_err());
+                term.resume().unwrap();
+
+                assert_eq!(*dest_buf.lock().unwrap(), expected);
+            }
+        }
     }
 
     fn render_canvas_to_vt(canvas: &Canvas, cols: usize, rows: usize) -> avt::Vt {
@@ -1602,11 +1933,16 @@ mod tests {
             raw_mode_enabled: false,
             supports_keyboard_enhancement: false,
             enabled_keyboard_enhancement: false,
+            active_focus_change: false,
+            active_mouse_capture: false,
+            active_bracketed_paste: false,
             prev_canvas_top_row,
             prev_canvas_height,
             size: None,
             prev_size_on_write: None,
             passthrough_appended_newline: None,
+            discard_input_before_reopen: false,
+            resume_step: ResumeStep::default(),
         }
     }
 
@@ -1631,11 +1967,16 @@ mod tests {
             raw_mode_enabled: false,
             supports_keyboard_enhancement: false,
             enabled_keyboard_enhancement: false,
+            active_focus_change: false,
+            active_mouse_capture: false,
+            active_bracketed_paste: false,
             prev_canvas_top_row: 0,
             prev_canvas_height,
             size: Some(term_size),
             prev_size_on_write: None,
             passthrough_appended_newline: None,
+            discard_input_before_reopen: false,
+            resume_step: ResumeStep::default(),
         }
     }
 

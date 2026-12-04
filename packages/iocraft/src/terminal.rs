@@ -3,13 +3,12 @@ use crate::canvas::Canvas;
 use crate::element::Output;
 use futures::{
     channel::mpsc,
-    future::pending,
+    future::{pending, Future},
     stream::{self, BoxStream, Stream, StreamExt},
 };
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    mem,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
@@ -158,7 +157,7 @@ impl Default for MockTerminalConfig {
 }
 
 struct MockTerminal {
-    config: MockTerminalConfig,
+    events: Arc<Mutex<BoxStream<'static, TerminalEvent>>>,
     output: mpsc::UnboundedSender<Canvas>,
 }
 
@@ -168,7 +167,7 @@ impl MockTerminal {
         let output = MockTerminalOutputStream { inner: output_rx };
         (
             Self {
-                config,
+                events: Arc::new(Mutex::new(config.events.chain(stream::pending()).boxed())),
                 output: output_tx,
             },
             output,
@@ -192,9 +191,12 @@ impl TerminalBackend for MockTerminal {
     }
 
     fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
-        let mut events = stream::pending().boxed();
-        mem::swap(&mut events, &mut self.config.events);
-        Ok(events.map(Ok).chain(stream::pending()).boxed())
+        let events = Arc::clone(&self.events);
+        Ok(
+            stream::poll_fn(move |cx| events.lock().unwrap().poll_next_unpin(cx))
+                .map(Ok)
+                .boxed(),
+        )
     }
 }
 
@@ -204,6 +206,13 @@ pub(crate) struct Terminal<'a> {
     subscribers: Vec<Weak<Mutex<TerminalEventsInner>>>,
     received_ctrl_c: bool,
     ignore_ctrl_c: bool,
+    pending_restore: Option<PendingRestore>,
+}
+
+// Restoration still owed after a suspension whose restore failed, so it can be retried.
+struct PendingRestore {
+    resume: bool,
+    reopen_input: bool,
 }
 
 impl<'a> Terminal<'a> {
@@ -215,6 +224,7 @@ impl<'a> Terminal<'a> {
             subscribers: Vec::new(),
             received_ctrl_c: false,
             ignore_ctrl_c: false,
+            pending_restore: None,
         }
     }
 
@@ -256,6 +266,46 @@ impl<'a> Terminal<'a> {
 
     pub fn set_fullscreen(&mut self, enabled: bool) -> io::Result<()> {
         self.inner.set_fullscreen(enabled)
+    }
+
+    // Fails without running `work` if the terminal can't be released or an earlier restore still
+    // fails.
+    pub async fn suspend<T>(&mut self, work: impl Future<Output = T>) -> io::Result<T> {
+        self.restore()?;
+        let _suspension = Suspension::begin(self)?;
+        Ok(work.await)
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        self.pending_restore = Some(PendingRestore {
+            resume: true,
+            reopen_input: self.event_stream.take().is_some(),
+        });
+        self.inner.suspend()
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        let Some(pending) = &mut self.pending_restore else {
+            return Ok(());
+        };
+        if pending.resume {
+            self.inner.resume()?;
+            pending.resume = false;
+        }
+        let reopen_input = pending.reopen_input;
+        if reopen_input {
+            self.event_stream = Some(self.inner.event_stream()?);
+        }
+        self.pending_restore = None;
+        if reopen_input {
+            // A resize read before the handoff may have been dropped with the old stream, so
+            // subscribers can't be assumed to know the current size.
+            self.refresh_size();
+            if let Some((width, height)) = self.size() {
+                self.dispatch_event(TerminalEvent::Resize(width, height));
+            }
+        }
+        Ok(())
     }
 
     pub fn ignore_ctrl_c(&mut self) {
@@ -301,51 +351,56 @@ impl<'a> Terminal<'a> {
     }
 
     pub async fn wait(&mut self) -> io::Result<()> {
-        match &mut self.event_stream {
-            Some(event_stream) => {
-                while let Some(event) = event_stream.next().await {
-                    let event = event?;
-                    if !self.ignore_ctrl_c {
-                        if let TerminalEvent::Key(KeyEvent {
-                            code: KeyCode::Char('c'),
-                            kind: KeyEventKind::Press,
-                            modifiers: KeyModifiers::CONTROL,
-                        }) = event
-                        {
-                            self.received_ctrl_c = true;
-                        }
-                        if self.received_ctrl_c {
-                            return Ok(());
-                        }
-                    }
-                    self.subscribers.retain(|subscriber| {
-                        if let Some(subscriber) = subscriber.upgrade() {
-                            let waker = {
-                                let mut subscriber = subscriber.lock().unwrap();
-                                subscriber.pending.push_back(event.clone());
-                                subscriber.waker.take()
-                            };
-                            if let Some(waker) = waker {
-                                waker.wake();
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                }
-                Err(io::Error::new(
+        while let Some(event_stream) = &mut self.event_stream {
+            let Some(event) = event_stream.next().await else {
+                return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "terminal event stream ended",
-                ))
+                ));
+            };
+            let event = event?;
+            if !self.ignore_ctrl_c {
+                if let TerminalEvent::Key(KeyEvent {
+                    code: KeyCode::Char('c'),
+                    kind: KeyEventKind::Press,
+                    modifiers: KeyModifiers::CONTROL,
+                }) = event
+                {
+                    self.received_ctrl_c = true;
+                }
+                if self.received_ctrl_c {
+                    return Ok(());
+                }
             }
-            None => pending().await,
+            self.dispatch_event(event);
         }
+        pending().await
+    }
+
+    fn dispatch_event(&mut self, event: TerminalEvent) {
+        self.subscribers.retain(|subscriber| {
+            let Some(subscriber) = subscriber.upgrade() else {
+                return false;
+            };
+            let waker = {
+                let mut subscriber = subscriber.lock().unwrap();
+                subscriber.pending.push_back(event.clone());
+                subscriber.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            true
+        });
     }
 
     pub fn events(&mut self) -> io::Result<TerminalEvents> {
         if self.event_stream.is_none() {
-            self.event_stream = Some(self.inner.event_stream()?);
+            if let Some(pending) = &mut self.pending_restore {
+                pending.reopen_input = true;
+            } else {
+                self.event_stream = Some(self.inner.event_stream()?);
+            }
         }
         let inner = Arc::new(Mutex::new(TerminalEventsInner {
             pending: VecDeque::new(),
@@ -395,6 +450,334 @@ impl Drop for SynchronizedUpdate<'_, '_> {
             let _ = inner.inner.end_frame();
         }
     }
+}
+
+struct Suspension<'a, 'b>(&'a mut Terminal<'b>);
+
+impl<'a, 'b> Suspension<'a, 'b> {
+    fn begin(terminal: &'a mut Terminal<'b>) -> io::Result<Self> {
+        let suspension = Self(terminal);
+        suspension.0.release()?;
+        Ok(suspension)
+    }
+}
+
+impl Drop for Suspension<'_, '_> {
+    fn drop(&mut self) {
+        let _ = self.0.restore();
+    }
+}
+
+#[cfg(test)]
+mod suspension_tests {
+    use super::*;
+    use futures::{future, FutureExt};
+
+    type Calls = Arc<Mutex<Vec<&'static str>>>;
+
+    struct RecordDrop(Calls, &'static str);
+
+    impl Drop for RecordDrop {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push(self.1);
+        }
+    }
+
+    #[derive(Default)]
+    struct Backend {
+        calls: Calls,
+        failure: Arc<Mutex<&'static str>>,
+        reported_size: Arc<Mutex<Option<(u16, u16)>>>,
+        size: Option<(u16, u16)>,
+    }
+
+    impl Backend {
+        fn call(&self, method: &'static str) -> io::Result<()> {
+            let mut calls = self.calls.lock().unwrap();
+            let fails = *self.failure.lock().unwrap() == method && !calls.is_empty();
+            calls.push(method);
+            if fails {
+                Err(io::Error::other(method))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl TerminalBackend for Backend {
+        fn refresh_size(&mut self) {
+            self.size = *self.reported_size.lock().unwrap();
+        }
+
+        fn size(&self) -> Option<(u16, u16)> {
+            self.size
+        }
+
+        fn clear_canvas(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_canvas(&mut self, _: Option<&Canvas>, _: &Canvas) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn print_above(&mut self, _: &[Passthrough<'_>]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn suspend(&mut self) -> io::Result<()> {
+            self.call("suspend")
+        }
+
+        fn resume(&mut self) -> io::Result<()> {
+            self.call("resume")
+        }
+
+        fn event_stream(&mut self) -> io::Result<BoxStream<'static, io::Result<TerminalEvent>>> {
+            self.call("events")?;
+            let input = RecordDrop(Arc::clone(&self.calls), "drop input");
+            Ok(stream::poll_fn(move |_| {
+                let _ = &input;
+                Poll::Pending
+            })
+            .boxed())
+        }
+    }
+
+    #[test]
+    fn suspension_releases_and_reclaims_input() {
+        let complete = [
+            "events",
+            "drop input",
+            "suspend",
+            "editor",
+            "resume",
+            "events",
+        ];
+        let rolled_back = ["events", "drop input", "suspend", "resume", "events"];
+        for (failure, expected) in [
+            ("", &complete[..]),
+            ("suspend", &rolled_back[..]),
+            ("resume", &complete[..5]),
+            ("events", &complete[..]),
+            ("editor", &complete[..]),
+        ] {
+            let calls = Calls::default();
+            let mut terminal = Terminal::with_backend(Box::new(Backend {
+                calls: Arc::clone(&calls),
+                failure: Arc::new(Mutex::new(failure)),
+                ..Backend::default()
+            }));
+            terminal.events().unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                smol::block_on(terminal.suspend(async {
+                    calls.lock().unwrap().push("editor");
+                    assert_ne!(failure, "editor", "editor panicked");
+                    "edited draft"
+                }))
+            }));
+            match failure {
+                "suspend" => assert_eq!(result.unwrap().unwrap_err().to_string(), failure),
+                "editor" => assert!(result.is_err()),
+                _ => assert_eq!(result.unwrap().unwrap(), "edited draft"),
+            }
+            assert_eq!(*calls.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn failed_restoration_can_be_retried() {
+        for (failure, expected) in [
+            (
+                "resume",
+                &[
+                    "drop input",
+                    "suspend",
+                    "resume",
+                    "resume",
+                    "resume",
+                    "events",
+                ][..],
+            ),
+            (
+                "events",
+                &[
+                    "drop input",
+                    "suspend",
+                    "resume",
+                    "events",
+                    "events",
+                    "events",
+                ][..],
+            ),
+        ] {
+            let calls = Calls::default();
+            let failing = Arc::new(Mutex::new(failure));
+            let mut terminal = Terminal::with_backend(Box::new(Backend {
+                calls: Arc::clone(&calls),
+                failure: Arc::clone(&failing),
+                reported_size: Arc::new(Mutex::new(Some((80, 24)))),
+                ..Backend::default()
+            }));
+            let mut events = terminal.events().unwrap();
+            let draft = smol::block_on(terminal.suspend(future::ready("edited draft")));
+            assert_eq!(draft.unwrap(), "edited draft");
+
+            let error = terminal.restore().unwrap_err();
+            assert_eq!(error.to_string(), failure);
+            assert!(events.next().now_or_never().is_none());
+
+            *failing.lock().unwrap() = "";
+            let mut new_events = terminal.events().unwrap();
+            assert!(terminal.event_stream.is_none());
+            terminal.restore().unwrap();
+            assert!(terminal.event_stream.is_some());
+            for events in [&mut events, &mut new_events] {
+                assert!(matches!(
+                    events.next().now_or_never(),
+                    Some(Some(TerminalEvent::Resize(80, 24)))
+                ));
+            }
+            assert_eq!(calls.lock().unwrap()[1..], *expected);
+        }
+    }
+
+    #[test]
+    fn first_subscription_during_restore_requests_input() {
+        let calls = Calls::default();
+        let failing = Arc::new(Mutex::new("resume"));
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            calls: Arc::clone(&calls),
+            failure: Arc::clone(&failing),
+            ..Backend::default()
+        }));
+        smol::block_on(terminal.suspend(future::ready(()))).unwrap();
+
+        let _events = terminal.events().unwrap();
+        assert!(terminal.event_stream.is_none());
+        *failing.lock().unwrap() = "";
+        terminal.restore().unwrap();
+
+        assert!(terminal.event_stream.is_some());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["suspend", "resume", "resume", "events"]
+        );
+    }
+
+    #[test]
+    fn suspension_finishes_an_earlier_failed_restore_first() {
+        let calls = Calls::default();
+        let failing = Arc::new(Mutex::new("events"));
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            calls: Arc::clone(&calls),
+            failure: Arc::clone(&failing),
+            ..Backend::default()
+        }));
+        terminal.events().unwrap();
+        smol::block_on(terminal.suspend(future::ready(()))).unwrap();
+
+        let error = smol::block_on(terminal.suspend(future::ready(()))).unwrap_err();
+        assert_eq!(error.to_string(), "events");
+
+        *failing.lock().unwrap() = "";
+        smol::block_on(terminal.suspend(future::ready(()))).unwrap();
+        assert!(terminal.event_stream.is_some());
+        assert_eq!(
+            calls.lock().unwrap()[1..],
+            [
+                "drop input",
+                "suspend",
+                "resume",
+                "events",
+                "events",
+                "events",
+                "drop input",
+                "suspend",
+                "resume",
+                "events"
+            ]
+        );
+    }
+
+    #[test]
+    fn dropping_suspension_drops_the_work_before_reopening_input() {
+        let calls = Calls::default();
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            calls: Arc::clone(&calls),
+            ..Backend::default()
+        }));
+        terminal.events().unwrap();
+        let work = RecordDrop(Arc::clone(&calls), "drop editor");
+        let mut suspension = Box::pin(terminal.suspend(async move {
+            let _work = work;
+            future::pending::<()>().await;
+        }));
+        assert!(suspension.as_mut().now_or_never().is_none());
+        assert_eq!(*calls.lock().unwrap(), ["events", "drop input", "suspend"]);
+        drop(suspension);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "events",
+                "drop input",
+                "suspend",
+                "drop editor",
+                "resume",
+                "events"
+            ]
+        );
+    }
+
+    #[test]
+    fn suspension_dispatches_a_resize_on_resume() {
+        let size = Arc::new(Mutex::new(Some((100, 24))));
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            reported_size: Arc::clone(&size),
+            size: Some((100, 24)),
+            ..Backend::default()
+        }));
+        let mut events = terminal.events().unwrap();
+        smol::block_on(terminal.suspend(async { *size.lock().unwrap() = Some((60, 14)) })).unwrap();
+        assert!(matches!(
+            events.next().now_or_never(),
+            Some(Some(TerminalEvent::Resize(60, 14)))
+        ));
+    }
+
+    #[test]
+    fn suspension_redelivers_a_resize_dropped_with_the_input_stream() {
+        let size = Arc::new(Mutex::new(Some((100, 24))));
+        let mut terminal = Terminal::with_backend(Box::new(Backend {
+            reported_size: Arc::clone(&size),
+            size: Some((100, 24)),
+            ..Backend::default()
+        }));
+        let mut events = terminal.events().unwrap();
+        // The render loop refreshes the cached size before the queued resize event is read.
+        *size.lock().unwrap() = Some((60, 14));
+        terminal.refresh_size();
+        smol::block_on(terminal.suspend(future::ready(()))).unwrap();
+        assert!(matches!(
+            events.next().now_or_never(),
+            Some(Some(TerminalEvent::Resize(60, 14)))
+        ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mock_events_survive_reopening_input() {
+    use futures::FutureExt;
+
+    let input = stream::iter([TerminalEvent::Resize(80, 24)]);
+    let (mut mock, _) = MockTerminal::new(MockTerminalConfig::with_events(input));
+    drop(mock.event_stream().unwrap());
+    let mut events = mock.event_stream().unwrap();
+    assert!(matches!(
+        events.next().now_or_never(),
+        Some(Some(Ok(TerminalEvent::Resize(80, 24))))
+    ));
 }
 
 #[cfg(test)]

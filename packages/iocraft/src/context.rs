@@ -2,12 +2,18 @@ use crate::backend::Passthrough;
 use core::{
     any::Any,
     cell::{Ref, RefCell, RefMut},
-    future::poll_fn,
+    future::{poll_fn, Future},
     mem,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
     task::{Poll, Waker},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    io,
+    sync::{Arc, Mutex, Weak},
+};
+
+mod terminal_suspensions;
+pub(crate) use terminal_suspensions::TerminalSuspensions;
 
 const MOUSE_CAPTURE_UNSET: u8 = 0;
 const MOUSE_CAPTURE_DISABLED: u8 = 1;
@@ -18,6 +24,7 @@ struct SystemContextInner {
     should_exit: AtomicBool,
     mouse_capture: AtomicU8,
     output: Mutex<Vec<Passthrough<'static>>>,
+    suspensions: Mutex<Weak<TerminalSuspensions>>,
     has_changed: AtomicBool,
     waker: Mutex<Option<Waker>>,
 }
@@ -63,6 +70,9 @@ impl SystemContext {
     /// without starting another render pass, so any state changes made alongside the call will not
     /// be displayed. To render a final frame before exiting, set some state instead and call this
     /// method from the component when that state is observed.
+    ///
+    /// If the terminal is suspended, the loop waits for the active handoff to finish before
+    /// exiting.
     pub fn exit(&self) {
         if !self.inner.should_exit.swap(true, Ordering::Relaxed) {
             self.notify();
@@ -71,6 +81,45 @@ impl SystemContext {
 
     pub(crate) fn should_exit(&self) -> bool {
         self.inner.should_exit.load(Ordering::Relaxed)
+    }
+
+    /// Temporarily releases the terminal to run a future, such as an interactive editor.
+    ///
+    /// Terminal input, rendering, and component hooks pause until the future completes.
+    /// Independent executor tasks can continue running during the handoff. The terminal is
+    /// restored before this method returns the future's output. If the terminal can't be
+    /// restored, the output is still returned and the render loop may end with that error.
+    ///
+    /// While the terminal is suspended, Ctrl-C sends an interrupt signal to this process as well
+    /// as to any child process it's running, which terminates the program by default.
+    ///
+    /// Custom terminal backends that manage terminal settings must implement
+    /// [`suspend`](crate::backend::TerminalBackend::suspend) and
+    /// [`resume`](crate::backend::TerminalBackend::resume) to release and reclaim them.
+    ///
+    /// Returns [`io::ErrorKind::NotConnected`] without a running terminal render loop and
+    /// [`io::ErrorKind::WouldBlock`] if another suspension is pending or active. If the terminal
+    /// can't be released, returns that error without running the future. If the loop ends
+    /// before the future completes, returns [`io::ErrorKind::BrokenPipe`].
+    /// Dropping the request before it starts skips the work. Once started, the render loop
+    /// drives the work even if the caller stops awaiting its result.
+    pub async fn suspend<F, T>(&self, work: F) -> io::Result<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let suspensions = self.inner.suspensions.lock().unwrap().upgrade();
+        let suspensions = suspensions.ok_or(io::ErrorKind::NotConnected)?;
+        let request = suspensions.request(work)?;
+        drop(suspensions);
+        self.notify();
+        request.wait().await
+    }
+
+    pub(crate) fn open_terminal_suspensions(&self) -> Arc<TerminalSuspensions> {
+        let suspensions = Arc::new(TerminalSuspensions::default());
+        *self.inner.suspensions.lock().unwrap() = Arc::downgrade(&suspensions);
+        suspensions
     }
 
     /// Toggles mouse capture on the terminal. If called from a component that is being dynamically
@@ -255,13 +304,75 @@ impl<'a> ContextStack<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::Output;
+    use crate::{
+        element::Output,
+        terminal::{MockTerminalConfig, Terminal},
+    };
     use core::task::Context as TaskContext;
-    use futures::{task::noop_waker, FutureExt};
+    use futures::{
+        task::{noop_waker, noop_waker_ref},
+        FutureExt,
+    };
     use std::{
         panic::{RefUnwindSafe, UnwindSafe},
         task::Wake,
     };
+
+    #[test]
+    fn test_suspension_requires_a_live_render_loop() {
+        let system = SystemContext::new();
+        let get_draft = || async { String::from("edited draft") };
+        let disconnected = smol::block_on(system.suspend(get_draft())).unwrap_err();
+        assert_eq!(disconnected.kind(), io::ErrorKind::NotConnected);
+
+        let suspensions = system.open_terminal_suspensions();
+        let mut request = Box::pin(system.suspend(get_draft()));
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        assert!(request.poll_unpin(&mut cx).is_pending());
+        let busy = smol::block_on(system.suspend(get_draft())).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+
+        drop(suspensions);
+        let closed = smol::block_on(request).unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::BrokenPipe);
+        let disconnected = smol::block_on(system.suspend(get_draft())).unwrap_err();
+        assert_eq!(disconnected.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn test_dropped_pending_suspension_is_skipped() {
+        let system = SystemContext::new();
+        let suspensions = system.open_terminal_suspensions();
+        let draft = Arc::new(String::from("canceled draft"));
+        let captured_draft = Arc::clone(&draft);
+        let mut request = Box::pin(system.suspend(async move { captured_draft }));
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        assert!(request.poll_unpin(&mut cx).is_pending());
+        assert_eq!(Arc::strong_count(&draft), 2);
+        drop(request);
+        assert_eq!(Arc::strong_count(&draft), 1);
+        assert!(!suspensions.has_pending());
+        assert!(suspensions.take().is_none());
+    }
+
+    #[test]
+    fn test_canceled_pending_suspension_does_not_block_a_retry() {
+        let system = SystemContext::new();
+        let suspensions = system.open_terminal_suspensions();
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        let mut canceled = Box::pin(system.suspend(async { "first draft" }));
+        assert!(canceled.poll_unpin(&mut cx).is_pending());
+        drop(canceled);
+
+        let mut retry = Box::pin(system.suspend(async { "second draft" }));
+        assert!(retry.poll_unpin(&mut cx).is_pending());
+        assert!(suspensions.has_pending());
+        let (mut terminal, _) = Terminal::mock(MockTerminalConfig::default());
+        let complete = smol::block_on(suspensions.take().unwrap().start(&mut terminal));
+        suspensions.finish();
+        complete();
+        assert_eq!(smol::block_on(retry).unwrap(), "second draft");
+    }
 
     #[test]
     fn test_waker_can_queue_output_when_dropped() {

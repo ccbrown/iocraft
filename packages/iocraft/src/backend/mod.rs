@@ -178,6 +178,23 @@ pub trait TerminalBackend: Send {
         Ok(())
     }
 
+    /// Returns the terminal to its normal state so that another program can use it, such as an
+    /// interactive editor. Paired with [`resume`](Self::resume).
+    ///
+    /// Any active input event stream is dropped before suspension and requested again after
+    /// [`resume`](Self::resume). The default implementation is a no-op.
+    fn suspend(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Prepares the terminal for rendering again after [`suspend`](Self::suspend). The next
+    /// [`write_canvas`](Self::write_canvas) call has no previous canvas to diff against.
+    ///
+    /// The default implementation is a no-op.
+    fn resume(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Erases the previously rendered canvas from the display.
     fn clear_canvas(&mut self) -> io::Result<()>;
 
