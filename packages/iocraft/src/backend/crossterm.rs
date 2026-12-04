@@ -851,7 +851,7 @@ impl<'a> CrosstermBackend<'a> {
         Ok(term)
     }
 
-    /// Attempts every step even if an earlier one fails, returning the first error.
+    // Attempts every step even if an earlier one fails, returning the first error.
     fn restore_terminal(&mut self) -> io::Result<()> {
         let raw_mode = self.set_raw_mode_enabled(false);
         let screen = if self.fullscreen {
