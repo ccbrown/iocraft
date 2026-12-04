@@ -38,6 +38,9 @@ macro_rules_attribute = "0.2.0"
 # version, so Cargo strips it when publishing.
 iocraft = { path = ".", features = ["serde"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["pty", "stdio"] }
+
 [[bench]]
 name = "scroll"
 harness = false

@@ -24,10 +24,12 @@ use futures::{
 };
 use std::{
     io::{self, stdin, IsTerminal, Write},
+    mem,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 impl From<ct::MediaKeyCode> for MediaKeyCode {
@@ -362,6 +364,7 @@ pub(crate) struct CrosstermBackend<'a> {
     /// there is only one physical cursor, so output from different hooks
     /// interleaves the same way plain `print!`/`println!` calls would.
     passthrough_appended_newline: Option<u16>,
+    discard_input_before_reopen: bool,
 }
 
 impl CrosstermBackend<'_> {
@@ -446,6 +449,21 @@ impl CrosstermBackend<'_> {
             self.passthrough_appended_newline = None;
         }
         Ok(())
+    }
+}
+
+// crossterm reads input ahead into a process-wide queue, and the reader thread of an `EventStream`
+// dropped for a handoff can read a little more before it stops. A new `EventStream` would replay
+// those events, so they're discarded on resume. Raw mode is still off then, so input typed since
+// the handoff is only readable once a line is complete.
+fn discard_buffered_input() {
+    // Dropping the event stream wakes its reader thread, which may still be releasing the lock.
+    let mut timeout = Duration::from_millis(5);
+    while event::poll(timeout).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+        timeout = Duration::ZERO;
     }
 }
 
@@ -547,6 +565,7 @@ impl TerminalBackend for CrosstermBackend<'_> {
     }
 
     fn suspend(&mut self) -> io::Result<()> {
+        self.discard_input_before_reopen |= self.raw_mode_enabled;
         self.restore_terminal()?;
         // Whatever runs while suspended moves the cursor, so the previous canvas can no longer be
         // located or cleared.
@@ -760,12 +779,13 @@ impl TerminalBackend for CrosstermBackend<'_> {
             return Ok(stream::pending().boxed());
         }
 
+        let events = EventStream::new();
+        if mem::take(&mut self.discard_input_before_reopen) {
+            discard_buffered_input();
+        }
         self.set_raw_mode_enabled(true)?;
 
-        Ok(terminal_events(
-            EventStream::new(),
-            self.focus_change.clone(),
-        ))
+        Ok(terminal_events(events, self.focus_change.clone()))
     }
 }
 
@@ -846,6 +866,7 @@ impl<'a> CrosstermBackend<'a> {
             size: None,
             prev_size_on_write: None,
             passthrough_appended_newline: None,
+            discard_input_before_reopen: false,
         };
         term.dest.queue(cursor::Hide)?;
         Ok(term)
@@ -1685,6 +1706,7 @@ mod tests {
             size: None,
             prev_size_on_write: None,
             passthrough_appended_newline: None,
+            discard_input_before_reopen: false,
         }
     }
 
@@ -1714,6 +1736,7 @@ mod tests {
             size: Some(term_size),
             prev_size_on_write: None,
             passthrough_appended_newline: None,
+            discard_input_before_reopen: false,
         }
     }
 
