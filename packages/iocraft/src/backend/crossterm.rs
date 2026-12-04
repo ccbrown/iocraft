@@ -918,17 +918,17 @@ impl<'a> CrosstermBackend<'a> {
         enabled: bool,
         set_raw_mode: impl FnOnce(bool) -> io::Result<()>,
     ) -> io::Result<()> {
+        let raw_mode = if self.raw_mode_enabled == enabled {
+            Ok(())
+        } else {
+            set_raw_mode(enabled).map(|()| self.raw_mode_enabled = enabled)
+        };
         if enabled {
-            self.sync_input_modes(true)?;
+            raw_mode?;
+            self.sync_input_modes(true)
+        } else {
+            raw_mode.and(self.sync_input_modes(false))
         }
-        if self.raw_mode_enabled != enabled {
-            set_raw_mode(enabled)?;
-        }
-        if !enabled {
-            self.sync_input_modes(false)?;
-        }
-        self.raw_mode_enabled = enabled;
-        Ok(())
     }
 
     fn sync_input_modes(&mut self, enabled: bool) -> io::Result<()> {
@@ -1595,6 +1595,38 @@ mod tests {
             assert_eq!(*dest_buf.lock().unwrap(), expected);
             assert_eq!(raw_mode_changes, [true, false]);
         }
+    }
+
+    #[test]
+    fn rollback_after_failed_input_cleanup_reenables_raw_mode() {
+        let (dest, dest_buf) = new_test_writer();
+        let mut term = new_inline_term(dest.clone(), 0);
+        term.set_bracketed_paste(true).unwrap();
+        term.set_focus_change(true).unwrap();
+        let mut raw_mode_changes = Vec::new();
+        let mut set_raw = |enabled| {
+            raw_mode_changes.push(enabled);
+            Ok(())
+        };
+        term.configure_input(true, &mut set_raw).unwrap();
+        dest_buf.lock().unwrap().clear();
+        term.dest = Box::new(TestWriter {
+            failure: Some(WriteFailure::WriteAfter(0)),
+            ..dest
+        });
+
+        assert!(term.configure_input(false, &mut set_raw).is_err());
+        term.configure_input(true, &mut set_raw).unwrap();
+
+        let mut expected = Vec::new();
+        expected
+            .queue(event::DisableFocusChange)
+            .unwrap()
+            .queue(event::EnableFocusChange)
+            .unwrap();
+        assert_eq!(*dest_buf.lock().unwrap(), expected);
+        term.configure_input(false, set_raw).unwrap();
+        assert_eq!(raw_mode_changes, [true, false, true, false]);
     }
 
     #[test]
