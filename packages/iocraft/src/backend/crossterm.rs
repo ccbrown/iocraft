@@ -15,7 +15,7 @@ use ::crossterm::event as ct;
 use ::crossterm::{
     cursor,
     event::{self, Event, EventStream},
-    terminal, ExecutableCommand, QueueableCommand,
+    terminal, Command, ExecutableCommand, QueueableCommand,
 };
 use futures::{
     future,
@@ -914,14 +914,11 @@ impl<'a> CrosstermBackend<'a> {
     }
 
     fn set_raw_mode_enabled(&mut self, raw_mode_enabled: bool) -> io::Result<()> {
+        if raw_mode_enabled {
+            self.sync_keyboard_enhancement(true)?;
+        }
         if raw_mode_enabled != self.raw_mode_enabled {
             if raw_mode_enabled {
-                if self.supports_keyboard_enhancement {
-                    self.dest.execute(event::PushKeyboardEnhancementFlags(
-                        event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
-                    ))?;
-                    self.enabled_keyboard_enhancement = true;
-                }
                 if self.bracketed_paste {
                     self.dest.execute(event::EnableBracketedPaste)?;
                 }
@@ -943,14 +940,48 @@ impl<'a> CrosstermBackend<'a> {
                 if self.mouse_capture {
                     self.dest.execute(event::DisableMouseCapture)?;
                 }
-                if self.enabled_keyboard_enhancement {
-                    self.dest.execute(event::PopKeyboardEnhancementFlags)?;
-                }
             }
             self.raw_mode_enabled = raw_mode_enabled;
         }
+        if !raw_mode_enabled {
+            self.sync_keyboard_enhancement(false)?;
+        }
         Ok(())
     }
+
+    fn sync_keyboard_enhancement(&mut self, enabled: bool) -> io::Result<()> {
+        if self.supports_keyboard_enhancement {
+            queue_input_mode(
+                &mut self.dest,
+                &mut self.enabled_keyboard_enhancement,
+                enabled,
+                event::PushKeyboardEnhancementFlags(
+                    event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+                ),
+                event::PopKeyboardEnhancementFlags,
+            )?;
+            self.dest.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn queue_input_mode(
+    dest: &mut impl Write,
+    active: &mut bool,
+    enabled: bool,
+    enable: impl Command,
+    disable: impl Command,
+) -> io::Result<()> {
+    if *active != enabled {
+        if enabled {
+            dest.queue(enable)?;
+        } else {
+            dest.queue(disable)?;
+        }
+        *active = enabled;
+    }
+    Ok(())
 }
 
 impl Drop for CrosstermBackend<'_> {
@@ -1497,6 +1528,31 @@ mod tests {
         term.set_focus_change(true).unwrap();
         let written = String::from_utf8(dest_buf.lock().unwrap().clone()).unwrap();
         assert!(written.is_empty(), "must not emit without raw mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_keyboard_enhancement_does_not_push_twice() {
+        let (dest, dest_buf) = new_test_writer();
+        let mut term = new_inline_term(dest, 0);
+        term.supports_keyboard_enhancement = true;
+        term.dest = Box::new(TestWriter {
+            buf: Arc::clone(&dest_buf),
+            failure: Some(WriteFailure::Flush),
+        });
+        assert!(term.sync_keyboard_enhancement(true).is_err());
+        term.sync_keyboard_enhancement(true).unwrap();
+        term.sync_keyboard_enhancement(false).unwrap();
+
+        let mut expected = Vec::new();
+        expected
+            .queue(event::PushKeyboardEnhancementFlags(
+                event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+            ))
+            .unwrap()
+            .queue(event::PopKeyboardEnhancementFlags)
+            .unwrap();
+        assert_eq!(*dest_buf.lock().unwrap(), expected);
     }
 
     #[test]
