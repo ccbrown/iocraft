@@ -566,12 +566,17 @@ impl TerminalBackend for CrosstermBackend<'_> {
 
     fn suspend(&mut self) -> io::Result<()> {
         self.discard_input_before_reopen |= self.raw_mode_enabled;
-        self.restore_terminal()?;
+        // The canvas is drawn again on resume, so leaving it would duplicate it in the scrollback.
+        let cleared = if self.fullscreen {
+            Ok(())
+        } else {
+            self.clear_canvas()
+        };
         // Whatever runs while suspended moves the cursor, so the previous canvas can no longer be
         // located or cleared.
         self.prev_canvas_height = 0;
         self.passthrough_appended_newline = None;
-        Ok(())
+        cleared.and(self.restore_terminal())
     }
 
     fn resume(&mut self) -> io::Result<()> {
@@ -1228,18 +1233,19 @@ mod tests {
         terminal.write_canvas(None, &canvas).unwrap();
     }
 
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_print_above_write_error_best_effort() {
-        struct FailingWriter;
-        impl Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let (dest, dest_buf) = new_test_writer();
         let mut term = new_inline_term(dest, 0);
         term.alt = Box::new(FailingWriter);
@@ -1478,29 +1484,51 @@ mod tests {
 
     #[test]
     fn test_suspend_and_resume_inline() {
-        let (dest, dest_buf) = new_test_writer();
+        let cases = [
+            ("", ["", "Edited draft", "Status", ""]),
+            (
+                "Editor output\r\n",
+                ["Editor output", "", "Edited draft", "Status"],
+            ),
+            (
+                "Editor output",
+                ["Editor output", "Edited draft", "Status", ""],
+            ),
+        ];
+        for (child_output, expected_lines) in cases {
+            let (dest, dest_buf) = new_test_writer();
+            let mut term = new_inline_term_with_size(dest, 0, (40, 5));
+            let draft = element!(Text(content: "Draft\nStatus")).render(None);
+            term.write_canvas(None, &draft).unwrap();
+
+            term.suspend().unwrap();
+            term.dest.write_all(child_output.as_bytes()).unwrap();
+            term.resume().unwrap();
+            let resumed_len = dest_buf.lock().unwrap().len();
+            term.clear_canvas().unwrap();
+            assert_eq!(dest_buf.lock().unwrap().len(), resumed_len);
+
+            let edited = element!(Text(content: "Edited draft\nStatus")).render(None);
+            term.write_canvas(None, &edited).unwrap();
+
+            let mut vt = avt::Vt::new(40, 5);
+            vt.feed_str(std::str::from_utf8(&dest_buf.lock().unwrap()).unwrap());
+            let lines: Vec<_> = (0..4)
+                .map(|y| vt.line(y).text().trim_end().to_string())
+                .collect();
+            assert_eq!(lines, expected_lines, "{child_output:?}");
+        }
+    }
+
+    #[test]
+    fn test_failed_suspend_forgets_the_previous_canvas() {
+        let (dest, _) = new_test_writer();
         let mut term = new_inline_term(dest, 3);
-
-        term.suspend().unwrap();
-        let mut expected = b"\r\n".to_vec();
-        expected.queue(cursor::Show).unwrap();
-        assert_eq!(*dest_buf.lock().unwrap(), expected);
-
-        term.dest.write_all(b"Editor output").unwrap();
-        term.resume().unwrap();
-        let resumed_len = dest_buf.lock().unwrap().len();
-        term.clear_canvas().unwrap();
-        assert_eq!(dest_buf.lock().unwrap().len(), resumed_len);
-
-        let initial = element!(Text(content: "Draft")).render(None);
-        let updated = element!(Text(content: "Edited draft")).render(None);
-        term.write_canvas(None, &initial).unwrap();
-        term.write_canvas(Some(&initial), &updated).unwrap();
-
-        let mut vt = avt::Vt::new(40, 5);
-        vt.feed_str(std::str::from_utf8(&dest_buf.lock().unwrap()).unwrap());
-        assert_eq!(vt.line(1).text().trim_end(), "Editor output");
-        assert_eq!(vt.line(2).text().trim_end(), "Edited draft");
+        term.dest = Box::new(FailingWriter);
+        term.passthrough_appended_newline = Some(4);
+        assert!(term.suspend().is_err());
+        assert_eq!(term.prev_canvas_height, 0);
+        assert_eq!(term.passthrough_appended_newline, None);
     }
 
     fn render_canvas_to_vt(canvas: &Canvas, cols: usize, rows: usize) -> avt::Vt {

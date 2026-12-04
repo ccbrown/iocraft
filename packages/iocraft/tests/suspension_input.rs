@@ -10,13 +10,17 @@ use rustix::{
 use std::{
     fs::File,
     io::{Read, Write},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     thread,
     time::Duration,
 };
 
 static TERMINAL: OnceLock<File> = OnceLock::new();
 static KEYS: Mutex<Vec<(char, bool)>> = Mutex::new(Vec::new());
+static CURSOR_QUERIED: AtomicBool = AtomicBool::new(false);
 
 fn type_keys(keys: &str) {
     TERMINAL.get().unwrap().write_all(keys.as_bytes()).unwrap();
@@ -37,13 +41,16 @@ fn open_pty() -> (File, File) {
 
 // Answers the queries crossterm sends so they don't wait for a timeout.
 fn answer_terminal_queries(mut controller: File) {
-    let mut buf = [0; 4096];
-    while let Ok(len @ 1..) = controller.read(&mut buf) {
-        let output = &buf[..len];
-        if output.windows(3).any(|w| w == b"\x1b[c") {
+    let mut recent = [0; 4];
+    let mut byte = [0];
+    while controller.read_exact(&mut byte).is_ok() {
+        recent.rotate_left(1);
+        recent[3] = byte[0];
+        if recent[1..] == *b"\x1b[c" {
             controller.write_all(b"\x1b[?62c").unwrap();
         }
-        if output.windows(4).any(|w| w == b"\x1b[6n") {
+        if recent == *b"\x1b[6n" {
+            CURSOR_QUERIED.store(true, Ordering::Relaxed);
             controller.write_all(b"\x1b[1;1R").unwrap();
         }
     }
@@ -100,4 +107,5 @@ fn input_read_ahead_before_a_suspension_is_not_replayed_after_it() {
     result.unwrap();
 
     assert_eq!(*KEYS.lock().unwrap(), [('e', false), ('q', true)]);
+    assert!(!CURSOR_QUERIED.load(Ordering::Relaxed));
 }
