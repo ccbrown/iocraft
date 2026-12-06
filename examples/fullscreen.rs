@@ -22,6 +22,11 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 kind,
                 ..
             }) if kind != KeyEventKind::Release => system.exit(),
+            TerminalEvent::Key(KeyEvent {
+                code: KeyCode::Char('p'),
+                kind,
+                ..
+            }) if kind != KeyEventKind::Release => panic!("oh no!"),
             _ => {}
         }
     });
@@ -48,7 +53,7 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             ) {
                 Text(content: format!("Current Time: {}", time.get().format("%r")))
             }
-            Text(content: "Press \"q\" to quit.")
+            Text(content: "Press \"q\" to quit or \"p\" to panic.")
         }
     }
 }
