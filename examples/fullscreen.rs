@@ -1,6 +1,8 @@
 use chrono::Local;
 use iocraft::prelude::*;
-use std::time::Duration;
+use std::{backtrace::Backtrace, sync::Mutex, time::Duration};
+
+static PANIC_REPORT: Mutex<Option<String>> = Mutex::new(None);
 
 #[component]
 fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -59,5 +61,20 @@ fn Example(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 }
 
 fn main() {
-    smol::block_on(element!(Example).fullscreen()).unwrap();
+    // Anything printed while the alternate screen is active is discarded when it is left, so
+    // the default panic output would be lost. Record the panic instead and print it once the
+    // unwinding has restored the terminal.
+    std::panic::set_hook(Box::new(|info| {
+        if let Ok(mut report) = PANIC_REPORT.lock() {
+            *report = Some(format!("{info}\n{}", Backtrace::capture()));
+        }
+    }));
+
+    if std::panic::catch_unwind(|| smol::block_on(element!(Example).fullscreen()).unwrap()).is_err()
+    {
+        if let Some(report) = PANIC_REPORT.lock().unwrap().take() {
+            eprintln!("{report}");
+        }
+        std::process::exit(101);
+    }
 }
