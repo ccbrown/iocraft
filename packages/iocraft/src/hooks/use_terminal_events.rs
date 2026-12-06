@@ -102,7 +102,7 @@ pub trait UseTerminalEvents: private::Sealed {
     ///
     /// Unlike [`Self::use_terminal_events`], this hook ignores mouse events outside the component's
     /// visible area, including ancestor clipping. Coordinates are relative to the component's
-    /// original, unclipped origin.
+    /// original, unclipped origin and are clamped to `u16::MAX` on each axis.
     fn use_local_terminal_events<F>(&mut self, f: F)
     where
         F: FnMut(TerminalEvent) + Send + 'static;
@@ -138,7 +138,7 @@ impl UseTerminalEvents for Hooks<'_, '_> {
 
 struct UseTerminalEventsImpl {
     events: Option<TerminalEvents>,
-    component_location: (Point<i16>, Size<u16>, Rect<u16>),
+    component_location: (Point<i64>, Size<i64>, Rect<i64>),
     in_component: bool,
     f: Option<Box<dyn FnMut(TerminalEvent) + Send + 'static>>,
 }
@@ -154,24 +154,22 @@ impl Hook for UseTerminalEventsImpl {
                 let (location, size, clip) = self.component_location;
                 match event {
                     TerminalEvent::FullscreenMouse(event) => {
-                        if event.column < clip.left
-                            || event.column >= clip.right
-                            || event.row < clip.top
-                            || event.row >= clip.bottom
+                        let row = i64::from(event.row);
+                        let column = i64::from(event.column);
+                        if column < clip.left
+                            || column >= clip.right
+                            || row < clip.top
+                            || row >= clip.bottom
                         {
                             continue;
                         }
-                        let row = i32::from(event.row) - i32::from(location.y);
-                        let column = i32::from(event.column) - i32::from(location.x);
-                        if row >= 0
-                            && column >= 0
-                            && row < i32::from(size.height)
-                            && column < i32::from(size.width)
-                        {
+                        let row = row.saturating_sub(location.y);
+                        let column = column.saturating_sub(location.x);
+                        if row >= 0 && column >= 0 && row < size.height && column < size.width {
                             if let Some(f) = &mut self.f {
                                 f(TerminalEvent::FullscreenMouse(FullscreenMouseEvent {
-                                    row: row as u16,
-                                    column: column as u16,
+                                    row: u16::try_from(row).unwrap_or(u16::MAX),
+                                    column: u16::try_from(column).unwrap_or(u16::MAX),
                                     ..event
                                 }));
                             }
@@ -202,7 +200,7 @@ impl Hook for UseTerminalEventsImpl {
 
     fn post_component_draw(&mut self, drawer: &mut crate::ComponentDrawer) {
         if self.in_component {
-            self.component_location = (drawer.canvas_position(), drawer.size(), drawer.clip_rect());
+            self.component_location = drawer.geometry();
         }
     }
 }
@@ -428,10 +426,43 @@ mod tests {
     }
 
     #[apply(test!)]
-    async fn test_local_mouse_coordinates_do_not_wrap_at_i16_boundary() {
+    async fn test_local_mouse_respects_wide_geometry_after_nested_translation() {
+        for (offset, expected_column) in [(20000, 40001), (40000, u16::MAX)] {
+            let hits = Arc::new(Mutex::new(Vec::new()));
+            element! {
+                View(width: 4, height: 1, overflow: Overflow::Hidden) {
+                    View(position: Position::Absolute, left: -offset, width: offset * 2 + 4, height: 1) {
+                        View(position: Position::Absolute, left: -offset, width: offset * 2 + 2, height: 1, overflow: Overflow::Hidden) {
+                            ClippedMouseTarget(hits: hits.clone(), left: 0, width: offset * 2 + 3, height: 1)
+                        }
+                    }
+                }
+            }
+            .mock_terminal_render_loop(MockTerminalConfig::with_events(stream::iter([
+                TerminalEvent::FullscreenMouse(FullscreenMouseEvent::new(
+                    MouseEventKind::Down(MouseButton::Left),
+                    1,
+                    0,
+                )),
+                TerminalEvent::FullscreenMouse(FullscreenMouseEvent::new(
+                    MouseEventKind::Down(MouseButton::Left),
+                    2,
+                    0,
+                )),
+                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Char('q'))),
+            ])))
+            .for_each(|_| async {})
+            .await;
+            assert_eq!(*hits.lock().unwrap(), vec![(expected_column, 0)]);
+        }
+    }
+
+    #[apply(test!)]
+    async fn test_local_mouse_coordinates_do_not_wrap_at_integer_boundaries() {
         for (width, height, left, target_width, target_height, column, row, expected) in [
             (1, 40001, -32768, 32769, 40001, 0, 40000, (32768, 40000)),
             (40001, 1, 0, 40001, 1, 40000, 0, (40000, 0)),
+            (65536, 1, 0, 65536, 1, u16::MAX, 0, (u16::MAX, 0)),
         ] {
             let hits = Arc::new(Mutex::new(Vec::new()));
             element! {

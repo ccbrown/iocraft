@@ -6,6 +6,7 @@ use std::{
     io::{self, Write},
     sync::{Arc, Once},
 };
+use taffy::{Point, Rect};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -309,13 +310,28 @@ impl Canvas {
         clip_width: usize,
         clip_height: usize,
     ) -> CanvasSubviewMut<'_> {
+        self.subview_mut_with_clip(
+            Point {
+                x: x as i64,
+                y: y as i64,
+            },
+            Rect {
+                left: clip_x as i64,
+                right: i64::try_from(clip_x as i128 + clip_width as i128).unwrap_or(i64::MAX),
+                top: clip_y as i64,
+                bottom: i64::try_from(clip_y as i128 + clip_height as i128).unwrap_or(i64::MAX),
+            },
+        )
+    }
+
+    pub(crate) fn subview_mut_with_clip(
+        &mut self,
+        origin: Point<i64>,
+        clip: Rect<i64>,
+    ) -> CanvasSubviewMut<'_> {
         CanvasSubviewMut {
-            y,
-            x,
-            clip_x,
-            clip_y,
-            clip_width,
-            clip_height,
+            origin,
+            clip,
             canvas: self,
         }
     }
@@ -564,29 +580,25 @@ impl Display for Canvas {
 /// Represents a writeable region of a [`Canvas`]. All coordinates provided to functions of this
 /// type are relative to the region's top-left corner.
 pub struct CanvasSubviewMut<'a> {
-    x: isize,
-    y: isize,
-    clip_x: isize,
-    clip_y: isize,
-    clip_width: usize,
-    clip_height: usize,
+    origin: Point<i64>,
+    clip: Rect<i64>,
     canvas: &'a mut Canvas,
 }
 
 impl CanvasSubviewMut<'_> {
     // Widen before adding: a valid clipped region need not fit in isize.
     fn clipped_rect(&self, x: isize, y: isize, w: usize, h: usize) -> (usize, usize, usize, usize) {
-        let left = self.x as i128 + x as i128;
-        let top = self.y as i128 + y as i128;
+        let left = i128::from(self.origin.x) + x as i128;
+        let top = i128::from(self.origin.y) + y as i128;
         let width = self.canvas.width() as i128;
         let height = self.canvas.height() as i128;
-        let start_x = left.max(self.clip_x as i128).clamp(0, width);
-        let start_y = top.max(self.clip_y as i128).clamp(0, height);
+        let start_x = left.max(i128::from(self.clip.left)).clamp(0, width);
+        let start_y = top.max(i128::from(self.clip.top)).clamp(0, height);
         let end_x = (left + w as i128)
-            .min(self.clip_x as i128 + self.clip_width as i128)
+            .min(i128::from(self.clip.right))
             .clamp(start_x, width);
         let end_y = (top + h as i128)
-            .min(self.clip_y as i128 + self.clip_height as i128)
+            .min(i128::from(self.clip.bottom))
             .clamp(start_y, height);
         (
             start_x as usize,
@@ -649,19 +661,18 @@ impl CanvasSubviewMut<'_> {
         style: CanvasTextStyle,
         hyperlink: Option<&Arc<str>>,
     ) {
-        let Ok(x) = isize::try_from(self.x as i128 + x as i128) else {
+        let Ok(x) = isize::try_from(i128::from(self.origin.x) + x as i128) else {
             return;
         };
-        let min_x = self.clip_x.max(0);
-        let max_x = (self.clip_x as i128 + self.clip_width as i128).min(self.canvas.width() as i128)
-            as isize;
-        if max_x <= min_x {
+        let min_x = self.clip.left.max(0);
+        let max_x = self.clip.right.min(self.canvas.width() as i64);
+        let min_y = i128::from(self.clip.top.max(0));
+        let max_y = i128::from(self.clip.bottom).min(self.canvas.height() as i128);
+        if max_x <= min_x || max_y <= min_y {
             return;
         }
-        let min_y = self.clip_y.max(0) as i128;
-        let max_y =
-            (self.clip_y as i128 + self.clip_height as i128).min(self.canvas.height() as i128);
-        let start_y = self.y as i128 + y as i128;
+        let columns = min_x as isize..max_x as isize;
+        let start_y = i128::from(self.origin.y) + y as i128;
         for (offset, line) in text.lines().enumerate() {
             let y = start_y + offset as i128;
             if y >= max_y {
@@ -669,7 +680,7 @@ impl CanvasSubviewMut<'_> {
             }
             if y >= min_y {
                 self.canvas
-                    .set_text_row(x, y as usize, line, style, min_x..max_x, hyperlink);
+                    .set_text_row(x, y as usize, line, style, columns.clone(), hyperlink);
             }
         }
     }
@@ -1332,6 +1343,35 @@ line two
             .subview_mut(0, 0, 0, 0, 5, 1)
             .set_text(0, 0, "a", CanvasTextStyle::default());
         assert!(!canvas.cell(0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_subview_with_a_wide_origin_and_empty_clip() {
+        let mut canvas = Canvas::new(4, 2);
+        let origin = Point { x: 0, y: -80_000 };
+        canvas
+            .subview_mut_with_clip(
+                origin,
+                Rect {
+                    left: 1,
+                    right: 3,
+                    top: 1,
+                    bottom: 2,
+                },
+            )
+            .set_text(0, 80_001, "abcd", CanvasTextStyle::default());
+        canvas
+            .subview_mut_with_clip(
+                origin,
+                Rect {
+                    left: 3,
+                    right: 1,
+                    top: 1,
+                    bottom: 2,
+                },
+            )
+            .set_text(0, 80_001, "wxyz", CanvasTextStyle::default());
+        assert_eq!(canvas.to_string(), "\n bc\n");
     }
 
     #[test]
