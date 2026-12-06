@@ -203,6 +203,12 @@ pub trait ElementExt: private::Sealed + Sized {
     /// Renders the element into a canvas.
     fn render(&mut self, max_width: Option<usize>) -> Canvas;
 
+    /// Returns the element's `(width, height)` in cells after component updates and layout,
+    /// without allocating a canvas or drawing.
+    fn measure(&mut self, max_width: Option<usize>) -> (usize, usize) {
+        crate::render::measure(self, max_width)
+    }
+
     /// Renders the element into a string.
     ///
     /// Note that unlike [`std::fmt::Display`] and [`std::string::ToString`], this method requires
@@ -750,6 +756,38 @@ mod tests {
         io,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn measure_matches_canvas_dimensions() {
+        let mut element = element! {
+            View(width: 100pct) {
+                Text(content: "Build passed\nTests complete", wrap: TextWrap::Wrap)
+            }
+        };
+        for (width, expected) in [(None, (14, 2)), (Some(8), (8, 4)), (Some(32), (32, 2))] {
+            assert_eq!(element.measure(width), expected);
+            let canvas = element.render(width);
+            assert_eq!((canvas.width(), canvas.height()), expected);
+        }
+        assert_eq!(element!(View).measure(None), (0, 0));
+    }
+
+    #[test]
+    fn measure_supports_large_layouts_without_drawing() {
+        #[component]
+        fn Large(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+            struct FailOnDraw;
+            impl Hook for FailOnDraw {
+                fn pre_component_draw(&mut self, _: &mut ComponentDrawer) {
+                    panic!("measuring must not draw the component");
+                }
+            }
+            hooks.use_hook(|| FailOnDraw);
+            element!(View(width: 100pct, height: 70_000))
+        }
+
+        assert_eq!(element!(Large).measure(Some(80)), (80, 70_000));
+    }
 
     struct RecordingBackend {
         calls: Arc<Mutex<Vec<&'static str>>>,
