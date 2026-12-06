@@ -72,7 +72,8 @@ fn main() {
 
     if std::panic::catch_unwind(|| smol::block_on(element!(Example).fullscreen()).unwrap()).is_err()
     {
-        if let Some(report) = PANIC_REPORT.lock().unwrap().take() {
+        let report = PANIC_REPORT.lock().unwrap().take();
+        if let Some(report) = report {
             eprintln!("{report}");
         }
         std::process::exit(101);
