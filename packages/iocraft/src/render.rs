@@ -276,6 +276,30 @@ impl ComponentDrawer<'_> {
             .map(|position| position.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
     }
 
+    /// Returns the component's layout bounds clipped to the canvas and its ancestors' clips.
+    /// Coordinates are relative to the component's top-left corner. The right and bottom edges
+    /// are exclusive, and edges beyond `isize::MAX` are clamped.
+    /// An empty result has all four edges set to zero.
+    pub fn visible_rect(&self) -> Rect<isize> {
+        let (position, size, clip) = self.geometry();
+        let local_edge = |edge: i64, origin, size| {
+            edge.saturating_sub(origin)
+                .min(size)
+                .clamp(0, isize::MAX as i64) as isize
+        };
+        let rect = Rect {
+            left: local_edge(clip.left, position.x, size.width),
+            right: local_edge(clip.right, position.x, size.width),
+            top: local_edge(clip.top, position.y, size.height),
+            bottom: local_edge(clip.bottom, position.y, size.height),
+        };
+        if rect.left < rect.right && rect.top < rect.bottom {
+            rect
+        } else {
+            Rect::default()
+        }
+    }
+
     pub(crate) fn geometry(&self) -> (Point<i64>, Size<i64>, Rect<i64>) {
         (self.node_position, self.node_size, self.clip_rect)
     }
@@ -1325,5 +1349,75 @@ mod tests {
         }
         .render(None);
         assert_eq!(canvas.get_text(0, 0, 1, 1), "v");
+    }
+
+    #[test]
+    fn visible_rect_is_local_and_respects_canvas_and_ancestor_clips() {
+        use std::sync::Mutex;
+
+        #[derive(Default, Props)]
+        struct ProbeProps {
+            rects: Arc<Mutex<Vec<Rect<isize>>>>,
+            left: i32,
+            top: i32,
+            width: i32,
+            height: i32,
+        }
+
+        #[component]
+        fn Probe(mut hooks: Hooks, props: &ProbeProps) -> impl Into<AnyElement<'static>> {
+            struct Capture(Arc<Mutex<Vec<Rect<isize>>>>);
+            impl Hook for Capture {
+                fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+                    self.0.lock().unwrap().push(drawer.visible_rect());
+                }
+            }
+
+            hooks.use_hook(|| Capture(Arc::clone(&props.rects)));
+            element!(View(
+                position: Position::Absolute,
+                left: props.left,
+                top: props.top,
+                width: props.width,
+                height: props.height,
+            ))
+        }
+
+        let rects = Arc::new(Mutex::new(Vec::new()));
+        let capture = || Arc::clone(&rects);
+        element! {
+            View(width: 12, height: 10) {
+                Probe(rects: capture(), left: 10, top: 7, width: 5, height: 5)
+                View(position: Position::Absolute, left: 3, top: 2, width: 6, height: 4, overflow: Overflow::Hidden) {
+                    Probe(rects: capture(), left: -2, top: -3, width: 10, height: 8)
+                    Probe(rects: capture(), left: 6, width: 4, height: 4)
+                    Probe(rects: capture(), top: 8, width: 4, height: 4)
+                    Probe(rects: capture(), width: 0, height: 4)
+                    Probe(rects: capture(), width: 4, height: 0)
+                }
+                View(position: Position::Absolute, left: -40000, top: -40000, width: 80010, height: 80010) {
+                    Probe(rects: capture(), left: -40000, top: -40000, width: 80004, height: 80005)
+                }
+            }
+        }
+        .render(None);
+        let edges: Vec<_> = rects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                (0, 0, 2, 3),
+                (2, 3, 8, 7),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (80000, 80000, 80004, 80005),
+            ]
+        );
     }
 }
