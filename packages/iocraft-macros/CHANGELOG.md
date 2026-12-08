@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8](https://github.com/ccbrown/iocraft/compare/iocraft-macros-v0.2.7...iocraft-macros-v0.2.8) - 2026-12-08
+
+### Other
+
+- clippy warning cleanup ([#344](https://github.com/ccbrown/iocraft/pull/344))
+
 ## [0.2.7](https://github.com/ccbrown/iocraft/compare/iocraft-macros-v0.2.6...iocraft-macros-v0.2.7) - 2026-11-09
 
 ### Fixed
